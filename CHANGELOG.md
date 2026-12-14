@@ -9,7 +9,7 @@ All notable changes to SassyTalkie. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com); versions map to Android
 `versionName` (versionCode in parentheses).
 
-## [Unreleased]
+## [3.2.16] (92) - 2026-12-14
 
 Long-session reachability: two phones in a session for a long time could
 stop reaching each other until one app was reopened.

@@ -27,8 +27,8 @@ android {
         minSdk = 24
         // Play requires targetSdk 36 for app updates from 31 August 2026.
         targetSdk = 36
-        versionCode = 91
-        versionName = "3.2.15"
+        versionCode = 92
+        versionName = "3.2.16"
         
         // Feature flag: enable or disable cellular (relay) transport at build time
         buildConfigField("boolean", "ENABLE_CELLULAR_RELAY", "true")
