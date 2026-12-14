@@ -22,11 +22,12 @@ use zeroize::Zeroize;
 
 use sassytalkie_core::sealed;
 
-/// Max queued packets before dropping oldest.
-/// 256 packets × 20ms = 5.12 seconds of audio buffer — absorbs longer
-/// cellular/relay backpressure spikes (OkHttp send retries, DO wake) without
-/// the drop-oldest path that previously looked like ~30% loss under load.
-const MAX_INBOUND_QUEUE_SIZE: usize = 64;
+/// Max queued inbound packets before dropping oldest.
+/// Sized for a relay catch-up burst, not for live audio: a reconnecting peer
+/// is replayed up to a 30 s window (1500 frames) far faster than real time,
+/// and at 64 packets most of a missed call was dropped on arrival. Live audio
+/// latency is bounded by `MAX_INBOUND_AGE`, not by this count.
+const MAX_INBOUND_QUEUE_SIZE: usize = 2048;
 const MAX_OUTBOUND_QUEUE_SIZE: usize = 32;
 const MAX_INBOUND_AGE: Duration = Duration::from_millis(1_200);
 const MAX_OUTBOUND_AGE: Duration = Duration::from_millis(500);

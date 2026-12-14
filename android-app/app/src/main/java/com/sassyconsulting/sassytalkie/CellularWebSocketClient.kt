@@ -100,6 +100,35 @@ class CellularWebSocketClient {
             val age = android.os.SystemClock.elapsedRealtime() - wakeNotedElapsedMs
             return if (age <= RelayCatchup.WAKE_HINT_TTL_MS) since else null
         }
+
+        // Restart catch-up. A process the system killed and restarted has no
+        // last-alive stamp, so its first connect asked for no replay and it
+        // heard a call only from the moment it rejoined. The service persists
+        // the time of the last inbound audio and hands it back here.
+        @Volatile private var restartSinceMs = 0L
+        @Volatile private var restartNotedElapsedMs = 0L
+        private const val RESTART_HINT_TTL_MS = 20_000L
+        private const val AUDIO_STAMP_INTERVAL_MS = 1_000L
+
+        /** Receives the wall-clock time of inbound audio, at most once a second. Set by the service. */
+        @Volatile
+        @JvmStatic
+        var audioAliveSink: ((Long) -> Unit)? = null
+
+        /** The process was restarted; audio was last heard at [lastAudioMs] (wall clock). */
+        @JvmStatic
+        fun noteSystemRestart(lastAudioMs: Long, nowMs: Long) {
+            val since = RelayCatchup.sinceMs(lastAudioMs, nowMs) ?: return
+            restartSinceMs = since
+            restartNotedElapsedMs = android.os.SystemClock.elapsedRealtime()
+        }
+
+        private fun takeRestartSince(): Long? {
+            val since = restartSinceMs
+            if (since <= 0L) return null
+            val age = android.os.SystemClock.elapsedRealtime() - restartNotedElapsedMs
+            return if (age <= RESTART_HINT_TTL_MS) since else null
+        }
         // The relay DO reaps any socket silent for >8s (1001 "Heartbeat stale").
         // Send a keepalive comfortably under that when nothing else is (see
         // sendKeepAlive) so a relay-only device doesn't flap-reconnect endlessly.
@@ -153,6 +182,8 @@ class CellularWebSocketClient {
      * only the gap we actually missed is replayed — see [RelayCatchup].
      */
     @Volatile private var lastAliveMs = 0L
+    /** Last time inbound audio was reported to [audioAliveSink]. */
+    @Volatile private var lastAudioStampMs = 0L
     /**
      * Elapsed-realtime ms of the last frame the socket accepted (0 = none on
      * this socket yet). See [RelaySendGap]: a long gap means the relay has
@@ -384,6 +415,11 @@ class CellularWebSocketClient {
                     }
                 }
                 // Otherwise treat as encrypted audio frame
+                val audioNow = lastAliveMs
+                if (audioNow - lastAudioStampMs >= AUDIO_STAMP_INTERVAL_MS) {
+                    lastAudioStampMs = audioNow
+                    audioAliveSink?.invoke(audioNow)
+                }
                 com.sassyconsulting.sassytalkie.debug.AudioTelemetry.onPacketReceived(raw.size)
                 SassyTalkNative.cellularOnMessage(raw)
             }
@@ -931,7 +967,7 @@ class CellularWebSocketClient {
                         // replay at all rather than a late burst.
                         val gapSince = if (hasCompletedHandshake) {
                             RelayCatchup.sinceMs(lastAliveMs, System.currentTimeMillis())
-                        } else null
+                        } else takeRestartSince()
                         // Answering a wake push: ask for the transmission that
                         // woke us, however long we were asleep.
                         RelayCatchup.choose(takeWakeSince(), gapSince)?.let {
