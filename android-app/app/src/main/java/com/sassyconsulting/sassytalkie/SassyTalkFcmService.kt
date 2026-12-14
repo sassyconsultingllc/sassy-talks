@@ -146,6 +146,7 @@ class SassyTalkFcmService : FirebaseMessagingService() {
                 val serviceIntent = Intent(applicationContext, WalkieService::class.java).apply {
                     action = WalkieService.ACTION_WAKE
                     putExtra(WalkieService.EXTRA_ROOM, room)
+                    putExtra(WalkieService.EXTRA_WAKE_TS, wakeTs?.toLongOrNull() ?: 0L)
                 }
                 try {
                     applicationContext.startService(serviceIntent)

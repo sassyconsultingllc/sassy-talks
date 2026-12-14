@@ -72,6 +72,8 @@ class WalkieService : Service() {
         /** Sent by [SassyTalkFcmService] when an inbound wake push arrives. */
         const val ACTION_WAKE = "com.sassyconsulting.sassytalkie.action.WAKE"
         const val EXTRA_ROOM = "room"
+        /** Relay clock (ms) at which the wake push was sent. */
+        const val EXTRA_WAKE_TS = "wake_ts"
 
         /** True while a WalkieService instance exists (sticky radio FGS). */
         @Volatile
@@ -226,6 +228,13 @@ class WalkieService : Service() {
         if (intent?.action == ACTION_WAKE) {
             val room = intent.getStringExtra(EXTRA_ROOM)
             Log.i(TAG, "WAKE intent received room=${room?.take(8)}")
+            // Someone is about to talk. The push only holds the CPU while its
+            // handler runs; without our own wake lock the phone went back to
+            // sleep before the relay socket was up again, and the wake did
+            // nothing. Incoming audio renews it; otherwise it lapses by itself.
+            renewActivityWakeLock()
+            // Lets the reconnect ask the relay for the audio that woke us.
+            CellularWebSocketClient.noteWakePush(intent.getLongExtra(EXTRA_WAKE_TS, 0L))
             serviceScope.launch { kickCellularReconnect() }
             // Stay sticky. The wake only reaches a service that is already
             // running in the foreground (see FcmWakePolicy), and the return
@@ -372,6 +381,10 @@ class WalkieService : Service() {
             val coord = pttCoordinator
             val client = coord?.cellularClient
             if (client != null) {
+                // "Connected" is not enough after a sleep: the relay drops a
+                // socket that was silent for 8 s, and OkHttp has not noticed
+                // yet. Trusting it here is why a wake push did nothing.
+                if (client.reviveIfStale("wake push")) return
                 if (client.isConnected()) {
                     Log.d(TAG, "kickCellularReconnect: already connected, skipping")
                     return

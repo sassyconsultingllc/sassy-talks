@@ -54,6 +54,8 @@ class CellularWebSocketClient {
         // still self-heals once connectivity returns (a successful connect
         // resets the attempt counter).
         private const val RECONNECT_FLOOR_MS = 60_000L
+        // Retry interval after /auth answers 400/401/403.
+        private const val AUTH_REFUSED_RETRY_MS = 5 * 60_000L
         // The relay force-closes (1008) only after extreme sustained abuse;
         // soft-drops start at ~120 msg/s. Pace under the soft cap so a
         // post-stall burst doesn't lose frames to soft-drop either.
@@ -77,6 +79,27 @@ class CellularWebSocketClient {
         var cumulativeSendDrops: Long = 0
             private set
         fun noteSendDrop() { cumulativeSendDrops++ }
+
+        // Wake-push catch-up hint. Process-wide because the push can arrive
+        // before any client exists (the service builds one to answer it).
+        @Volatile private var wakeSinceMs = 0L
+        @Volatile private var wakeNotedElapsedMs = 0L
+
+        /** A wake push stamped [wakeTsMs] (relay clock) just arrived. */
+        @JvmStatic
+        fun noteWakePush(wakeTsMs: Long) {
+            val since = RelayCatchup.sinceForWake(wakeTsMs) ?: return
+            wakeSinceMs = since
+            wakeNotedElapsedMs = android.os.SystemClock.elapsedRealtime()
+        }
+
+        /** The hint for connects made while it is fresh. A retry asks again; frames already heard are dropped by the replay window. */
+        private fun takeWakeSince(): Long? {
+            val since = wakeSinceMs
+            if (since <= 0L) return null
+            val age = android.os.SystemClock.elapsedRealtime() - wakeNotedElapsedMs
+            return if (age <= RelayCatchup.WAKE_HINT_TTL_MS) since else null
+        }
         // The relay DO reaps any socket silent for >8s (1001 "Heartbeat stale").
         // Send a keepalive comfortably under that when nothing else is (see
         // sendKeepAlive) so a relay-only device doesn't flap-reconnect endlessly.
@@ -130,6 +153,12 @@ class CellularWebSocketClient {
      * only the gap we actually missed is replayed — see [RelayCatchup].
      */
     @Volatile private var lastAliveMs = 0L
+    /**
+     * Elapsed-realtime ms of the last frame the socket accepted (0 = none on
+     * this socket yet). See [RelaySendGap]: a long gap means the relay has
+     * already dropped us, whatever OkHttp still reports.
+     */
+    @Volatile private var lastSendElapsedMs = 0L
     /** When the current dial began, and when its socket opened (wall clock). */
     @Volatile private var attemptStartedAtMs = 0L
     @Volatile private var openedAtMs = 0L
@@ -248,6 +277,9 @@ class CellularWebSocketClient {
         if (baseWsUrl.isBlank()) {
             Log.e(TAG, "No WS URL — set room first")
             isConnecting.set(false)
+            // Reached from a retry too. Returning without re-arming ended the
+            // chain, and the relay stayed down for the rest of the session.
+            scheduleReconnect("no relay url")
             return false
         }
         // Room id (= QR session_id). Log a short fingerprint so split-room
@@ -273,8 +305,12 @@ class CellularWebSocketClient {
                 Log.e(TAG, "Auth fetch failed: ${err?.message}")
                 SassyTalkNative.cellularOnError("auth: ${err?.message ?: "unknown"}")
                 if (isTerminalAuthError(err)) {
-                    closed.set(true)
-                    Log.e(TAG, "Terminal relay authentication failure; reconnect disabled until explicit connect")
+                    // A 4xx from /auth is normally permanent (bad room), but it
+                    // also happens for a few minutes around a relay deploy or a
+                    // secret rotation. Latching the client closed left the radio
+                    // dead until the app was restarted; retry slowly instead.
+                    Log.e(TAG, "Relay refused authentication; retrying every ${AUTH_REFUSED_RETRY_MS / 1000}s")
+                    scheduleReconnect("auth refused: ${err?.message}", AUTH_REFUSED_RETRY_MS)
                 } else {
                     scheduleReconnect("auth failure: ${err?.message}")
                 }
@@ -309,6 +345,7 @@ class CellularWebSocketClient {
                 hasCompletedHandshake = true
                 lastAliveMs = System.currentTimeMillis()
                 openedAtMs = lastAliveMs
+                lastSendElapsedMs = android.os.SystemClock.elapsedRealtime()
                 stabilityReset?.cancel(false)
                 stabilityReset = try {
                     reconnectScheduler.schedule({
@@ -450,6 +487,22 @@ class CellularWebSocketClient {
     }
 
     /**
+     * Re-dial at once if our own silence shows the relay has dropped this
+     * socket (see [RelaySendGap]). Called wherever the phone may have just
+     * come out of sleep: the keepalive tick, a wake push, a PTT press.
+     * Returns true when a re-dial was started.
+     */
+    fun reviveIfStale(reason: String): Boolean {
+        if (closed.get() || !isConnected.get()) return false
+        val last = lastSendElapsedMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!RelaySendGap.reaped(last, now)) return false
+        Log.w(TAG, "No relay send for ${now - last}ms ($reason) — the relay has dropped this socket; re-dialing")
+        reconnectNow("silent ${now - last}ms: $reason")
+        return true
+    }
+
+    /**
      * The network changed at [changedAtMs]. Re-dial unless the open socket, or
      * the attempt in flight, began after the change and so already runs on the
      * new network: tearing that one down only adds a second outage.
@@ -500,7 +553,7 @@ class CellularWebSocketClient {
      * backoff. Cancels any prior pending attempt so we never have more than
      * one reconnect in flight concurrently.
      */
-    private fun scheduleReconnect(cause: String) {
+    private fun scheduleReconnect(cause: String, minDelayMs: Long = 0L) {
         // A disconnect()ed client must stay down until someone explicitly
         // calls connect() on it again. Without this, the graceful-close
         // callback for the disconnect itself re-arms a reconnect and the
@@ -520,8 +573,9 @@ class CellularWebSocketClient {
         }
         // Up to 25% jitter so every phone does not retry in lockstep after a
         // relay restart.
-        val delayMs = baseDelayMs +
-            java.util.concurrent.ThreadLocalRandom.current().nextLong(baseDelayMs / 4 + 1)
+        val delayMs = maxOf(baseDelayMs, minDelayMs).let {
+            it + java.util.concurrent.ThreadLocalRandom.current().nextLong(it / 4 + 1)
+        }
         val scheduledGeneration = generation.current()
         cancelPendingReconnect()
         // shutdown() stops this executor; a late failure callback must not
@@ -619,7 +673,10 @@ class CellularWebSocketClient {
                 Log.w(TAG, "WS send threw: ${e.message}")
                 false
             }
-            if (accepted) return true
+            if (accepted) {
+                lastSendElapsedMs = android.os.SystemClock.elapsedRealtime()
+                return true
+            }
             attempt++
             try {
                 Thread.sleep(SEND_RETRY_SLEEP_MS)
@@ -780,6 +837,10 @@ class CellularWebSocketClient {
      */
     private fun sendKeepAlive() {
         if (!isConnected.get()) return
+        // First tick after a sleep: the timers stood still, the relay did not.
+        // Runs even when PttCoordinator covers the heartbeat, because its
+        // loop sleeps through a suspend just the same.
+        if (reviveIfStale("keepalive")) return
         // PttCoordinator's own 2s heartbeat already keeps the socket alive —
         // but only when the coordinator is actually pumping heartbeats through
         // THIS client. A bare `pttCoordinator != null` check was wrong: after
@@ -868,10 +929,13 @@ class CellularWebSocketClient {
                         // whole ~30 s window, every reconnect) replayed audio we
                         // had already heard and stale control; a long gap gets no
                         // replay at all rather than a late burst.
-                        if (hasCompletedHandshake) {
-                            RelayCatchup.sinceMs(lastAliveMs, System.currentTimeMillis())?.let {
-                                builder.setQueryParameter("since", it.toString())
-                            }
+                        val gapSince = if (hasCompletedHandshake) {
+                            RelayCatchup.sinceMs(lastAliveMs, System.currentTimeMillis())
+                        } else null
+                        // Answering a wake push: ask for the transmission that
+                        // woke us, however long we were asleep.
+                        RelayCatchup.choose(takeWakeSince(), gapSince)?.let {
+                            builder.setQueryParameter("since", it.toString())
                         }
                         val authedUrl = builder.build().toString().let { toWsScheme(it) }
                         onResult(authedUrl, null)
