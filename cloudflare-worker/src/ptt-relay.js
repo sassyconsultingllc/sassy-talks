@@ -202,8 +202,8 @@ const MAX_INBOUND_FRAME_BYTES = 64 * 1024;
 const BUFFER_MAX_FRAMES = 1500;        // ~30 s of audio at 50 fps (20 ms Opus)
 const BUFFER_MAX_BYTES  = 2 * 1024 * 1024; // ~2 MB hard cap regardless of count
 const BUFFER_TTL_MS     = 30_000;      // drop frames older than this on replay
-export const REPLAY_CHUNK = 24;        // frames per replay chunk, well under a client's 64-packet queue
-export const REPLAY_CHUNK_GAP_MS = 20; // pause between chunks
+export const REPLAY_CHUNK = 10;        // frames per replay chunk
+export const REPLAY_CHUNK_GAP_MS = 100; // pause between chunks: 100 frames/s, 5x real time
 
 /**
  * Build a PARTNER_OFFLINE TLV binary frame for the given peerId.
@@ -895,11 +895,11 @@ export class PttRoom extends DurableObject {
       .map((entry) => entry.frame);
     if (pending.length === 0) return;
 
-    // Pace the replay. Released clients queue only 64 inbound packets, so a
-    // window sent as one burst overflowed that queue and most of a missed
-    // call was dropped on arrival. REPLAY_CHUNK frames every
-    // REPLAY_CHUNK_GAP_MS is about 25x real time: a full 30 s window takes
-    // roughly 1.2 s, and the receiver drains each chunk before the next.
+    // Pace the replay. Released clients queue 64 inbound packets, drop any
+    // that wait more than 1.2 s, and drain at well under 200 frames/s, so a
+    // window sent as one burst lost most of a missed call on arrival. At
+    // 100 frames/s (5x real time) the receiver keeps up: a 6 s call takes
+    // about 1.2 s to replay and a full 30 s window about 6 s.
     let sent = 0;
     for (const frame of pending) {
       try {

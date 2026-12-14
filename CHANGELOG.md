@@ -19,9 +19,12 @@ relay, with the app process frozen to stand in for a sleeping phone.
   sent a reconnecting phone its missed audio as one burst, and the app queued
   only 64 inbound packets, so a 6 s call that ended before the phone
   reconnected played back as about 2 s. The relay now paces the replay in
-  chunks of 24 frames every 20 ms, which fixes every installed version, and
-  the app's inbound queue holds a full replay window. Live audio latency is
-  still bounded by the queue's 1.2 s age limit.
+  at 100 frames a second (5x real time), which a released client can keep up
+  with. The app's inbound queue now holds a full replay window and no longer
+  discards replayed audio as too old while it waits to be read; live audio
+  is still bounded by the 1.2 s age limit. On the emulator the same call now
+  plays back as 5.2 to 5.8 s with no gaps; the first 0.2 to 0.8 s is still
+  clipped.
 - **A restarted app lost the start of a call (Android):** a process the system
   killed and restarted reconnected without asking for replay, so it heard a
   call only from the moment it rejoined. The service now remembers when audio
