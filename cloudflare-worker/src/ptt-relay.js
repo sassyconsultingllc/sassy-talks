@@ -202,6 +202,8 @@ const MAX_INBOUND_FRAME_BYTES = 64 * 1024;
 const BUFFER_MAX_FRAMES = 1500;        // ~30 s of audio at 50 fps (20 ms Opus)
 const BUFFER_MAX_BYTES  = 2 * 1024 * 1024; // ~2 MB hard cap regardless of count
 const BUFFER_TTL_MS     = 30_000;      // drop frames older than this on replay
+export const REPLAY_CHUNK = 24;        // frames per replay chunk, well under a client's 64-packet queue
+export const REPLAY_CHUNK_GAP_MS = 20; // pause between chunks
 
 /**
  * Build a PARTNER_OFFLINE TLV binary frame for the given peerId.
@@ -893,11 +895,11 @@ export class PttRoom extends DurableObject {
       .map((entry) => entry.frame);
     if (pending.length === 0) return;
 
-    // Pace the replay so a full ~1500-frame window doesn't land as one
-    // synchronous burst. A small yield every CHUNK frames keeps the DO
-    // responsive to live traffic and lets backpressure surface as a send
-    // throw (which we treat as "peer gone" and stop).
-    const CHUNK = 50; // ~1 s of audio per chunk at 50 fps
+    // Pace the replay. Released clients queue only 64 inbound packets, so a
+    // window sent as one burst overflowed that queue and most of a missed
+    // call was dropped on arrival. REPLAY_CHUNK frames every
+    // REPLAY_CHUNK_GAP_MS is about 25x real time: a full 30 s window takes
+    // roughly 1.2 s, and the receiver drains each chunk before the next.
     let sent = 0;
     for (const frame of pending) {
       try {
@@ -907,12 +909,8 @@ export class PttRoom extends DurableObject {
         return;
       }
       sent++;
-      if (sent % CHUNK === 0) {
-        // Yield to the event loop between chunks so live fan-out and the
-        // sweeper aren't starved during a long catch-up. A microtask yield
-        // (no timer, no `scheduler` global / compat-flag dependency) is enough
-        // to let queued WS messages and the alarm run between chunks.
-        await Promise.resolve();
+      if (sent % REPLAY_CHUNK === 0 && sent < pending.length) {
+        await new Promise((resolve) => setTimeout(resolve, REPLAY_CHUNK_GAP_MS));
       }
     }
   }
