@@ -110,6 +110,8 @@ class PttCoordinator(
         /** Min gap between successive OP_WAKE broadcasts. Cheap frame, but
          *  emitting on every key-down would still be wasteful on a hot mic. */
         private const val WAKE_COOLDOWN_MS = 2_000L
+        // Bluetooth-only nudge to quiet peers while nobody is talking.
+        private const val IDLE_WAKE_COOLDOWN_MS = 30_000L
         /** Extra delay before starting audio when we just emitted a wake — gives
          *  woken peers a beat to re-handshake / fire their first HB back so the
          *  initial talk burst isn't dropped on stale transports. */
@@ -343,6 +345,10 @@ class PttCoordinator(
 
     /** Broadcast a beacon and record whether anyone could have received it. */
     private fun sendEmergencyBeacon(frame: ByteArray): Boolean {
+        // The relay push-wakes sleeping phones for a WAKE or a PTT start, not
+        // for a beacon. Send the WAKE with it so an SOS reaches them; the
+        // cooldown here and the relay's own per-phone limit bound the pushes.
+        maybeWakeStalePeers(viaRelay = true, force = true)
         val delivered = broadcastEmergencyFrame(frame)
         undeliveredEmergencyFrame = if (delivered) null else frame
         if (selfEmergencyDelivered.value != delivered) {
@@ -631,6 +637,10 @@ class PttCoordinator(
      */
     fun onPttPressed(): Boolean {
         try { onRadioActivity?.invoke() } catch (_: Throwable) {}
+        // A press right after the phone woke: if the relay dropped our socket
+        // while we slept, re-dial now instead of talking into it. The bearer
+        // check below then reports the truth for this press.
+        try { cellularClient?.reviveIfStale("ptt") } catch (_: Throwable) {}
         if (FloorArbitration.shouldBlockLocal(floorPeerId != null, selfEmergencyActive.value)) {
             _pttRejectReason.value = "Channel busy"
             Log.i(TAG, "PTT blocked by authenticated busy-channel state")
@@ -783,23 +793,36 @@ class PttCoordinator(
      * the caller uses this to extend the pre-audio delay so woken peers have
      * a beat to fire a fresh heartbeat and re-warm their socket.
      */
-    private fun maybeWakeStalePeers(): Boolean {
+    private fun maybeWakeStalePeers(viaRelay: Boolean = true, force: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
         val stalePeers = liveness.peerIds().filter {
             liveness.health(it, now) == PeerHealth.STALE
         }
-        if (stalePeers.isEmpty()) return false
-        if (now - lastWakeSentMs < WAKE_COOLDOWN_MS) {
-            Log.d(TAG, "WAKE suppressed by cooldown (last=${now - lastWakeSentMs}ms ago)")
+        // [force]: an SOS wakes everyone, including peers this phone has not
+        // heard from yet and so does not track as stale.
+        if (stalePeers.isEmpty() && !force) return false
+        val cooldown = if (viaRelay) WAKE_COOLDOWN_MS else IDLE_WAKE_COOLDOWN_MS
+        val last = if (viaRelay) lastWakeSentMs else lastIdleWakeSentMs
+        if (now - last < cooldown) {
+            Log.d(TAG, "WAKE suppressed by cooldown (last=${now - last}ms ago)")
             return false
         }
-        lastWakeSentMs = now
+        if (viaRelay) lastWakeSentMs = now
+        lastIdleWakeSentMs = now
         val wake = ControlFrame.encodeWake(selfEpoch, now)
         bleSignaling?.broadcastControl(wake)
-        cellularClient?.sendBinary(wake)
-        Log.i(TAG, "WAKE broadcast — stale peers: ${stalePeers.size}/${liveness.peerIds().size}")
+        // On the relay a WAKE makes the server push-wake every sleeping peer.
+        // That is right when someone is about to talk. Sent from the idle
+        // paths it woke each sleeping phone every 10 s for as long as any
+        // other phone was awake: the battery never rested, and a stream of
+        // high-priority pushes that show nothing is what gets an app's pushes
+        // demoted, after which a real call no longer wakes anyone.
+        if (viaRelay) cellularClient?.sendBinary(wake)
+        Log.i(TAG, "WAKE broadcast (relay=$viaRelay) — stale peers: ${stalePeers.size}/${liveness.peerIds().size}")
         return true
     }
+
+    @Volatile private var lastIdleWakeSentMs = 0L
 
     private val partnerOfflineSeenMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
@@ -819,7 +842,9 @@ class PttCoordinator(
         val last = partnerOfflineSeenMs.put(offlinePeerId, now)
         if (last != null && now - last < PARTNER_OFFLINE_DEDUP_MS) return
         Log.i(TAG, "Partner socket idle: $offlinePeerId — keeping on channel for wake")
-        maybeWakeStalePeers()
+        // An idle peer whose phone went to sleep is expected; it is woken by
+        // push when someone talks. Nudge over Bluetooth only.
+        maybeWakeStalePeers(viaRelay = false)
     }
 
     fun onPttReleased() = forceStop("release")
@@ -1225,7 +1250,7 @@ class PttCoordinator(
                 // without waiting for the next PTT (OP_WAKE on wire; FCM is
                 // server-side when audio/presence needs a cold start).
                 if (stale) {
-                    maybeWakeStalePeers()
+                    maybeWakeStalePeers(viaRelay = false)
                 }
             }
         }

@@ -9,7 +9,45 @@ All notable changes to SassyTalkie. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com); versions map to Android
 `versionName` (versionCode in parentheses).
 
-## [Unreleased]
+## [3.2.16] (92) - 2026-12-14
+
+Long-session reachability: two phones in a session for a long time could
+stop reaching each other until one app was reopened.
+
+### Fixed
+- **A phone back from sleep kept a dead relay socket (Android):** the relay
+  drops a socket that is silent for 8 s, and heartbeat timers stop while the
+  phone sleeps. On waking, the app still counted the socket as connected
+  until OkHttp noticed, up to 30 s later. Sends went nowhere, and a wake
+  push that found the radio "connected" did nothing. The client now treats
+  a gap of 10 s in its own sends as proof the relay dropped it and re-dials
+  at once: on the keepalive tick, on a wake push, on a PTT press and when
+  the radio screen opens.
+- **Wake push that did not last (Android):** the push held the CPU only
+  while its handler ran, so the phone could sleep again before the relay
+  was back. The service now takes its activity wake lock for a wake push.
+- **The transmission that woke a phone was lost (Android):** a reconnect
+  after more than 15 s of silence asks for no replay, which is every wake
+  from sleep. The wake push's timestamp is now the replay cursor, so the
+  phone hears the call it was woken for.
+- **Idle phones push-woke each other all day (Android):** any awake phone
+  sent a relay WAKE every 2 s for each quiet peer, and again whenever a
+  peer's socket closed, so the relay pushed each sleeping phone every 10 s.
+  That drained both batteries, and a steady stream of high-priority pushes
+  that show nothing is what gets an app's pushes delayed. Idle nudges now
+  go over Bluetooth only, every 30 s. A PTT press and an SOS still wake
+  peers through the relay; an SOS now sends the WAKE itself.
+- **No push for a phone that had just gone to sleep (relay):** a silent
+  socket counted as attached until the sweeper closed it 8 to 10 s later,
+  so a talker in that window woke nobody. A socket silent for 6 s no longer
+  counts as attached for wake pushes.
+- **Reconnect chain could end (Android):** a retry that found no relay URL
+  returned without scheduling another, and a 400/401/403 from `/auth`
+  disabled reconnecting until the app restarted. Both now keep retrying,
+  the second every 5 minutes.
+- **Presence upload was one-shot (Android):** a failed upload left the
+  phone with no push registration until the next relay connect. It now
+  retries three times.
 
 ## [3.2.15] (91) - 2026-11-21
 

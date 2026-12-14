@@ -38,6 +38,9 @@ object PresenceClient {
 
     private val JSON_MEDIA = "application/json".toMediaType()
 
+    /** Wait after each failed upload; the last entry ends the attempts. */
+    private val UPLOAD_RETRY_BACKOFF_MS = longArrayOf(2_000L, 8_000L, 30_000L, 0L)
+
     /** Returns true on 2xx, false otherwise. Logs failures but never throws. */
     fun upload(context: Context, roomId: String, fcmToken: String): Boolean {
         if (roomId.isBlank() || fcmToken.isBlank()) return false
@@ -82,7 +85,14 @@ object PresenceClient {
                 .addOnSuccessListener { token ->
                     if (!token.isNullOrBlank()) {
                         Thread {
-                            upload(appCtx, roomId, token)
+                            // Without this row the relay cannot push-wake this
+                            // phone once its socket drops, so one failed POST
+                            // (relay just reconnected, network still settling)
+                            // must not be the end of it.
+                            for (backoffMs in UPLOAD_RETRY_BACKOFF_MS) {
+                                if (upload(appCtx, roomId, token)) break
+                                try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { break }
+                            }
                         }.apply { name = "presence-upload"; isDaemon = true }.start()
                     }
                 }

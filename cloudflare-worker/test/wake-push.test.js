@@ -4,6 +4,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { routeWakePush, normalizeWakePlatform } from "../src/wake-push.js";
 import { sendApnsWakePush, apnsConfigGaps } from "../src/apns.js";
+import { attachedPeers, ATTACHED_FRESH_MS } from "../src/ptt-relay.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -70,5 +71,48 @@ describe("sendApnsWakePush", () => {
       "APNs not configured: missing APNS_PRIVATE_KEY, APNS_BUNDLE_ID",
     );
     expect(fetches).toEqual([]);
+  });
+});
+
+describe("attachedPeers", () => {
+  const now = 1_000_000;
+  const sock = (session, readyState = 1) => ({ session, readyState });
+
+  it("counts a peer that heartbeated recently", () => {
+    const got = attachedPeers([sock({ peer: "a", lastSeenMs: now - 2_000 })], now);
+    expect([...got]).toEqual(["a"]);
+  });
+
+  it("does not count a silent socket the sweeper has not reaped yet", () => {
+    const got = attachedPeers(
+      [sock({ peer: "asleep", lastSeenMs: now - ATTACHED_FRESH_MS - 1 })],
+      now,
+    );
+    expect(got.has("asleep")).toBe(false);
+  });
+
+  it("counts a peer once when its new socket is live and the old one is silent", () => {
+    const got = attachedPeers(
+      [
+        sock({ peer: "a", lastSeenMs: now - 9_000 }),
+        sock({ peer: "a", lastSeenMs: now - 500 }),
+      ],
+      now,
+    );
+    expect([...got]).toEqual(["a"]);
+  });
+
+  it("skips closing, announced, non-open and anonymous sockets", () => {
+    const got = attachedPeers(
+      [
+        sock({ peer: "closing", lastSeenMs: now, closing: true }),
+        sock({ peer: "gone", lastSeenMs: now, offlineNotified: true }),
+        sock({ peer: "half", lastSeenMs: now }, 2),
+        sock({ peer: "", lastSeenMs: now }),
+        sock(null),
+      ],
+      now,
+    );
+    expect(got.size).toBe(0);
   });
 });

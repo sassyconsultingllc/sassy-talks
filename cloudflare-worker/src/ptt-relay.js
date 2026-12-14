@@ -86,6 +86,29 @@ export function looksLikeTrigger(bytes) {
 }
 
 /**
+ * Peer ids that count as reachable over a live socket, so need no wake push.
+ *
+ * A phone that goes to sleep stops sending but leaves its socket open until
+ * the sweeper reaps it, 8 to 10 s later. For those seconds it used to count as
+ * attached, so a talker who keyed up just after the other phone slept got no
+ * push for it, and the per-transmission trigger had already been spent. A
+ * client heartbeats every 2 to 4 s; one silent for ATTACHED_FRESH_MS is
+ * treated as asleep. A push to a phone that turns out to be awake is harmless.
+ */
+export const ATTACHED_FRESH_MS = 6_000;
+export function attachedPeers(sockets, nowMs) {
+  const attached = new Set();
+  for (const { session: s, readyState } of sockets) {
+    if (!s || !s.peer) continue;
+    if (s.offlineNotified || s.closing) continue;
+    if (typeof readyState === "number" && readyState !== 1) continue;
+    if (s.lastSeenMs && nowMs - s.lastSeenMs > ATTACHED_FRESH_MS) continue;
+    attached.add(s.peer);
+  }
+  return attached;
+}
+
+/**
  * Same classifier the clients use (core::protocol::is_control_frame_shape):
  * opcode 0x10..0x20 AND a TLV length that exactly covers the frame. Sealed
  * control (0x18) matches; sealed audio (random nonce first) practically never.
@@ -794,14 +817,13 @@ export class PttRoom extends DurableObject {
     // completes the close handshake, which a dead phone never does. Counting
     // it as attached suppressed the wake push for exactly the peer that
     // needed one.
-    const attached = new Set();
-    for (const ws of activeSockets) {
-      const s = this.sessions.get(ws) || ws.deserializeAttachment() || null;
-      if (!s || !s.peer) continue;
-      if (s.offlineNotified || s.closing) continue;
-      if (typeof ws.readyState === "number" && ws.readyState !== 1) continue;
-      attached.add(s.peer);
-    }
+    const attached = attachedPeers(
+      activeSockets.map((ws) => ({
+        session: this.sessions.get(ws) || ws.deserializeAttachment() || null,
+        readyState: ws.readyState,
+      })),
+      Date.now(),
+    );
 
     // Get the room's presence list (cached briefly to keep KV traffic sane
     // when bursts of wake / PTT_START frames arrive close together).

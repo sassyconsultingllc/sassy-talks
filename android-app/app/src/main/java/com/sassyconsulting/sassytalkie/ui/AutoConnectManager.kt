@@ -317,7 +317,12 @@ class AutoConnectManager private constructor(private val context: Context) {
         return connectMutex.withLock {
             if (walkieService != null) attachWalkieService(walkieService)
             when {
-                _state.value == ConnectState.CONNECTED -> true
+                _state.value == ConnectState.CONNECTED -> {
+                    // Opening the screen after the phone slept: the relay may
+                    // have dropped the socket this state still counts as up.
+                    cellularClient?.reviveIfStale("screen opened")
+                    true
+                }
                 requestedAt != connectGeneration -> false
                 !stillWanted() -> false
                 else -> {
