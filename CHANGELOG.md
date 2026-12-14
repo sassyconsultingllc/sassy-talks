@@ -9,6 +9,25 @@ All notable changes to SassyTalkie. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com); versions map to Android
 `versionName` (versionCode in parentheses).
 
+## [3.2.17] (93) - 2026-12-14
+
+Found by running the 3.2.16 release build on an emulator against the live
+relay, with the app process frozen to stand in for a sleeping phone.
+
+### Fixed
+- **A missed call was mostly dropped on replay (relay, Android):** the relay
+  sent a reconnecting phone its missed audio as one burst, and the app queued
+  only 64 inbound packets, so a 6 s call that ended before the phone
+  reconnected played back as about 2 s. The relay now paces the replay in
+  chunks of 24 frames every 20 ms, which fixes every installed version, and
+  the app's inbound queue holds a full replay window. Live audio latency is
+  still bounded by the queue's 1.2 s age limit.
+- **A restarted app lost the start of a call (Android):** a process the system
+  killed and restarted reconnected without asking for replay, so it heard a
+  call only from the moment it rejoined. The service now remembers when audio
+  last arrived (written at most once a second, only while audio is coming in)
+  and the restarted radio asks the relay for what came after.
+
 ## [3.2.16] (92) - 2026-12-14
 
 Long-session reachability: two phones in a session for a long time could
