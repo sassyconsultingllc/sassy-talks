@@ -22,11 +22,12 @@ use zeroize::Zeroize;
 
 use sassytalkie_core::sealed;
 
-/// Max queued packets before dropping oldest.
-/// 256 packets × 20ms = 5.12 seconds of audio buffer — absorbs longer
-/// cellular/relay backpressure spikes (OkHttp send retries, DO wake) without
-/// the drop-oldest path that previously looked like ~30% loss under load.
-const MAX_INBOUND_QUEUE_SIZE: usize = 64;
+/// Max queued inbound packets before dropping oldest.
+/// Sized for a relay catch-up burst, not for live audio: a reconnecting peer
+/// is replayed up to a 30 s window (1500 frames) far faster than real time,
+/// and at 64 packets most of a missed call was dropped on arrival. Live audio
+/// latency is bounded by `MAX_INBOUND_AGE`, not by this count.
+const MAX_INBOUND_QUEUE_SIZE: usize = 2048;
 const MAX_OUTBOUND_QUEUE_SIZE: usize = 32;
 const MAX_INBOUND_AGE: Duration = Duration::from_millis(1_200);
 const MAX_OUTBOUND_AGE: Duration = Duration::from_millis(500);
@@ -122,6 +123,9 @@ pub struct PacketQueue {
 struct QueuedPacket {
     data: Vec<u8>,
     queued_at: Instant,
+    /// Relay catch-up audio: stored and played as a whole utterance, so it is
+    /// never too old to be worth playing.
+    keep: bool,
 }
 
 impl PacketQueue {
@@ -140,7 +144,18 @@ impl PacketQueue {
         self.push_at(data, Instant::now());
     }
 
+    /// Push a relay catch-up frame. Exempt from the age limit: a replay window
+    /// arrives faster than the RX thread drains it, and the tail of a missed
+    /// call was being dropped as stale while it waited its turn.
+    pub fn push_replay(&self, data: Vec<u8>) {
+        self.push_inner(data, Instant::now(), true);
+    }
+
     fn push_at(&self, data: Vec<u8>, queued_at: Instant) {
+        self.push_inner(data, queued_at, false);
+    }
+
+    fn push_inner(&self, data: Vec<u8>, queued_at: Instant, keep: bool) {
         let mut q = self.inner.lock().unwrap();
         self.drop_stale_locked(&mut q, Instant::now());
         if q.len() >= self.max_size {
@@ -153,7 +168,11 @@ impl PacketQueue {
                 );
             }
         }
-        q.push_back(QueuedPacket { data, queued_at });
+        q.push_back(QueuedPacket {
+            data,
+            queued_at,
+            keep,
+        });
     }
 
     /// Cumulative number of frames discarded by drop-oldest overflow.
@@ -202,7 +221,7 @@ impl PacketQueue {
         let mut dropped = 0;
         while q
             .front()
-            .map(|p| now.saturating_duration_since(p.queued_at) > self.max_age)
+            .map(|p| !p.keep && now.saturating_duration_since(p.queued_at) > self.max_age)
             .unwrap_or(false)
         {
             q.pop_front();
@@ -386,7 +405,7 @@ impl CellularTransport {
                 return;
             }
             self.replayed_audio += 1;
-            self.inbound.push(inner.to_vec());
+            self.inbound.push_replay(inner.to_vec());
             return;
         }
         self.inbound.push(data);
@@ -549,6 +568,22 @@ fn urlencoded(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_frames_outlive_the_age_limit() {
+        let q = PacketQueue::new(8, Duration::from_millis(10));
+        let old = Instant::now() - Duration::from_millis(500);
+        q.push_at(vec![1], old);
+        assert_eq!(q.pop(), None, "a stale live frame is dropped");
+        q.push_inner(vec![2], old, true);
+        q.push_inner(vec![3], old, true);
+        assert_eq!(
+            q.pop(),
+            Some(vec![2]),
+            "replayed audio is kept however long it waited"
+        );
+        assert_eq!(q.pop(), Some(vec![3]));
+    }
 
     fn relay_replay(original: &[u8]) -> Vec<u8> {
         let mut out = vec![sassytalkie_core::protocol::OP_REPLAY_FRAME, 0, 0];

@@ -74,6 +74,8 @@ class WalkieService : Service() {
         const val EXTRA_ROOM = "room"
         /** Relay clock (ms) at which the wake push was sent. */
         const val EXTRA_WAKE_TS = "wake_ts"
+        private const val RELAY_STATE_PREFS = "sassy_relay_state"
+        private const val KEY_LAST_AUDIO_MS = "last_audio_ms"
 
         /** True while a WalkieService instance exists (sticky radio FGS). */
         @Volatile
@@ -161,6 +163,12 @@ class WalkieService : Service() {
         super.onCreate()
         isRunning = true
         Log.i(TAG, "Service created")
+        // Remembered across a process kill so the restarted radio can ask the
+        // relay for the part of a call it missed while it was down.
+        val relayState = getSharedPreferences(RELAY_STATE_PREFS, MODE_PRIVATE)
+        CellularWebSocketClient.audioAliveSink = { ms ->
+            relayState.edit().putLong(KEY_LAST_AUDIO_MS, ms).apply()
+        }
         createNotificationChannel()
         registerPttToggleReceiver()
         emergencyAuditStore = EmergencyAuditStore(this)
@@ -303,6 +311,10 @@ class WalkieService : Service() {
         // in standby, unreachable, until the user opened the app.
         if (intent == null) {
             Log.i(TAG, "Restarted by the system — resuming the radio without the UI")
+            CellularWebSocketClient.noteSystemRestart(
+                getSharedPreferences(RELAY_STATE_PREFS, MODE_PRIVATE).getLong(KEY_LAST_AUDIO_MS, 0L),
+                System.currentTimeMillis(),
+            )
             serviceScope.launch { resumeRadio("system-restart") }
         }
 
@@ -464,6 +476,7 @@ class WalkieService : Service() {
 
     override fun onDestroy() {
         Log.i(TAG, "Service destroyed")
+        CellularWebSocketClient.audioAliveSink = null
         isRunning = false
         destroyed = true
         // The connection manager outlives this service (it is process-wide);
