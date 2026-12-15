@@ -27,19 +27,73 @@ on:
       - 'scripts/**'
       - '.github/workflows/**'
   workflow_dispatch:
+    inputs:
+      ios_runner:
+        description: 'Runner label for the iOS job (use an alternate pool when macos-15 arm64 is starved)'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options: ['macos-15', 'macos-26', 'macos-15-intel']
 
 permissions:
   contents: read
 
+# One CI run per PR / ref. Superseded PR pushes are cancelled so macOS jobs
+# never stack in the hosted queue; main pushes are allowed to finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: Detect iOS-relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.diff.outputs.ios }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        name: Diff against base
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # The macOS pool is the scarcest runner we use. Only spend it when the
+          # Swift app, the iOS crate, shared core, the FFI checker or CI changed.
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "ios=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          base="${PR_BASE:-${PUSH_BEFORE:-}}"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "ios=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # Capture first: `git diff | grep -q` under pipefail can SIGPIPE
+          # git and turn a match into a false negative.
+          changed="$(git diff --name-only "$base" HEAD)"
+          if grep -qE '^(ios-native/|core/|scripts/check-ios-ffi\.py$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+            echo "ios=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ios=false" >> "$GITHUB_OUTPUT"
+          fi
+
   worker:
     name: Cloudflare Worker tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: cloudflare-worker
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
@@ -49,8 +103,11 @@ jobs:
   android-jvm:
     name: Android JVM unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
         with:
           java-version: '17'
@@ -68,12 +125,14 @@ jobs:
   rust-quality:
     name: Rust format, clippy, and native tests
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1ff72ee08e3cb84d84adba594e0a297990fc1ed3 # stable
         with:
           toolchain: stable
@@ -129,8 +188,11 @@ jobs:
   elf-alignment:
     name: 16 KiB ELF alignment
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
       - name: Install readelf
         run: sudo apt-get update && sudo apt-get install -y binutils
       - name: Check committed JNI shared libraries
@@ -172,6 +234,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
       # CMake 4 dropped cmake_minimum_required(< 3.5) compat; audiopus_sys's
       # bundled libopus still declares it.
@@ -181,6 +244,8 @@ jobs:
         working-directory: tauri-desktop
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
@@ -205,7 +270,16 @@ jobs:
     # Nothing else compiles the Swift side: the host `cargo test` above only
     # exercises portable Rust. This links the static lib into the Xcode project
     # exactly as build.sh does and builds for the simulator, unsigned.
-    runs-on: macos-15
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    # Hosted macOS arm64 capacity is constrained: jobs have sat unassigned and
+    # been dropped ("not acquired by Runner of type hosted"). Precedence:
+    # manual dispatch input > repo variable IOS_RUNNER > macos-15. Set
+    # IOS_RUNNER to macos-15-intel or macos-26 to move every run to another
+    # pool without a code change.
+    runs-on: ${{ inputs.ios_runner || vars.IOS_RUNNER || 'macos-15' }}
+    # Covers build time only; queue time is not counted by timeout-minutes.
+    timeout-minutes: 40
     env:
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     defaults:
@@ -213,6 +287,8 @@ jobs:
         working-directory: ios-native
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1ff72ee08e3cb84d84adba594e0a297990fc1ed3 # stable
         with:
           toolchain: stable
@@ -223,10 +299,17 @@ jobs:
           cargo build --release --locked --target aarch64-apple-ios-sim
           cargo build --release --locked --target x86_64-apple-ios
           mkdir -p target/universal-sim/release
-          lipo -create             target/aarch64-apple-ios-sim/release/libsassytalkie_ios.a             target/x86_64-apple-ios/release/libsassytalkie_ios.a             -output target/universal-sim/release/libsassytalkie_ios.a
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libsassytalkie_ios.a \
+            target/x86_64-apple-ios/release/libsassytalkie_ios.a \
+            -output target/universal-sim/release/libsassytalkie_ios.a
       - name: Bridging header matches the Rust FFI
         run: python3 ../scripts/check-ios-ffi.py
       - name: Build app for simulator (unsigned)
         run: |
           set -euo pipefail
-          xcodebuild -project SassyTalkie.xcodeproj -scheme SassyTalkie             -sdk iphonesimulator -configuration Debug             -destination 'generic/platform=iOS Simulator'             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO             build | tail -200
+          xcodebuild -project SassyTalkie.xcodeproj -scheme SassyTalkie \
+            -sdk iphonesimulator -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build | tail -200
