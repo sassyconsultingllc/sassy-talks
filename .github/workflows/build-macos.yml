@@ -49,9 +49,11 @@ concurrency:
 jobs:
   build-macos:
     # macos-14 was retired on 2026-11-02 ("configuration ... is not supported").
-    # Override with repo variable MACOS_DESKTOP_RUNNER (e.g. macos-15-intel,
-    # macos-26) when the arm64 pool is starved.
-    runs-on: ${{ vars.MACOS_DESKTOP_RUNNER || 'macos-15' }}
+    # Default is the Intel pool: arm64 macos-15 jobs have repeatedly been
+    # dropped unassigned. The universal target cross-compiles the arm64 slice.
+    # Intel images end Aug 2027; switch back with repo variable
+    # MACOS_DESKTOP_RUNNER=macos-15 (or macos-26) before then.
+    runs-on: ${{ vars.MACOS_DESKTOP_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 60
     env:
       # libopus (bundled by audiopus_sys → built via CMake) declares a
