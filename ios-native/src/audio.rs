@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-XQV26S2RW56I
-use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 /// Audio Module for iOS
 ///
 /// Interfaces with Swift's AVAudioEngine for recording and playback
@@ -36,7 +37,7 @@ pub const PLAYOUT_MAX_SAMPLES: usize = FRAME_SIZE * 15;
 /// with the global FFI state lock or the RX writer's producer lock.
 #[derive(Clone)]
 pub struct PlayoutHandle {
-    consumer: Arc<Mutex<HeapConsumer<i16>>>,
+    consumer: Arc<Mutex<HeapCons<i16>>>,
     primed: Arc<AtomicBool>,
 }
 
@@ -48,7 +49,7 @@ impl PlayoutHandle {
             return 0;
         };
         if !self.primed.load(Ordering::Acquire) {
-            if consumer.len() < PLAYOUT_PREBUFFER_SAMPLES {
+            if consumer.occupied_len() < PLAYOUT_PREBUFFER_SAMPLES {
                 return 0;
             }
             self.primed.store(true, Ordering::Release);
@@ -140,12 +141,12 @@ pub struct AudioEngine {
     state: Arc<Mutex<AudioState>>,
 
     // Input ring buffer (mic → transmission)
-    input_producer: Arc<Mutex<HeapProducer<i16>>>,
-    input_consumer: Arc<Mutex<HeapConsumer<i16>>>,
+    input_producer: Arc<Mutex<HeapProd<i16>>>,
+    input_consumer: Arc<Mutex<HeapCons<i16>>>,
 
     // Output ring buffer (reception → speaker)
-    output_producer: Arc<Mutex<HeapProducer<i16>>>,
-    output_consumer: Arc<Mutex<HeapConsumer<i16>>>,
+    output_producer: Arc<Mutex<HeapProd<i16>>>,
+    output_consumer: Arc<Mutex<HeapCons<i16>>>,
     output_primed: Arc<AtomicBool>,
 }
 
@@ -243,7 +244,7 @@ impl AudioEngine {
     pub fn read_input_frame(&self) -> Result<AudioFrame, AudioError> {
         let mut consumer = self.input_consumer.lock().unwrap();
 
-        if consumer.len() < FRAME_SIZE {
+        if consumer.occupied_len() < FRAME_SIZE {
             return Err(AudioError::BufferUnderflow);
         }
 
@@ -261,7 +262,7 @@ impl AudioEngine {
     /// audio first if this frame would push latency past [`PLAYOUT_MAX_SAMPLES`].
     pub fn write_output_frame(&self, frame: &AudioFrame) -> Result<(), AudioError> {
         let mut producer = self.output_producer.lock().unwrap();
-        let queued = producer.len();
+        let queued = producer.occupied_len();
         if queued + frame.samples.len() > PLAYOUT_MAX_SAMPLES {
             let excess = queued + frame.samples.len() - PLAYOUT_MAX_SAMPLES;
             // Lock order is always producer then consumer; the render thread
@@ -287,13 +288,13 @@ impl AudioEngine {
 
     /// Get available input samples
     pub fn input_available(&self) -> usize {
-        self.input_consumer.lock().unwrap().len()
+        self.input_consumer.lock().unwrap().occupied_len()
     }
 
     /// Get available output space
     pub fn output_available(&self) -> usize {
-        // ringbuf 0.3 Producer: free_len() = unoccupied slots (0.4 renamed it vacant_len).
-        self.output_producer.lock().unwrap().free_len()
+        // Unoccupied slots (ringbuf 0.3 called this free_len).
+        self.output_producer.lock().unwrap().vacant_len()
     }
 }
 
