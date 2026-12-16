@@ -9,6 +9,22 @@ All notable changes to SassyTalkie. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com); versions map to Android
 `versionName` (versionCode in parentheses).
 
+## [3.2.18] (94) - 2026-12-16
+
+Found on a two-emulator smoke test of the 3.2.17 release build.
+
+### Fixed
+- **Audio path falsely marked degraded (Android):** with two peers, both
+  echoes of the pre-transmit probe could be counted, and the second computed
+  a bogus round-trip time from an already-cleared send time. The probe send
+  time is now claimed atomically, so only one echo is measured.
+
+### Security
+- ringbuf 0.5.3 (RUSTSEC-2026-0293, double free in `skip`/`clear`) for the
+  iOS and desktop audio buffers.
+- Patched serde_json, url, ctutils, memmap2 and rustix in the Android, core
+  and iOS native crates; JNI libraries rebuilt for arm64-v8a and x86_64.
+
 ## [3.2.17] (93) - 2026-12-14
 
 Found by running the 3.2.16 release build on an emulator against the live
