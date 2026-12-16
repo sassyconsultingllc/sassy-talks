@@ -218,6 +218,9 @@ const LANDING_HTML = `<!DOCTYPE html>
   </main>
 
   <script>
+    // This script lives inside a JS template literal, where a backslash escape
+    // such as \\/ is consumed before the browser sees it. Write slashes in
+    // regexes as [/] so the emitted source parses (see viewer.test.js).
     (function () {
       // The full deep link (including the #key fragment) only exists in the
       // browser's address bar — reconstruct it client-side.
@@ -243,7 +246,7 @@ const LANDING_HTML = `<!DOCTYPE html>
           // and falls back to intent:// with a Play link, rather than relying
           // on the custom scheme alone. The app still ACCEPTS the old scheme
           // inbound, so links minted before the change keep working.
-          return 'sassy-talks://v' + u.pathname.replace(/^\/v/, '') + u.hash;
+          return 'sassy-talks://v' + u.pathname.replace(/^[/]v/, '') + u.hash;
         } catch (e) {
           return href;
         }
@@ -263,7 +266,7 @@ const LANDING_HTML = `<!DOCTYPE html>
             // intent:// host/path#Intent;scheme=sassytalk;package=…;end
             // Fragment keys are unreliable in intent:// — prefer custom scheme
             // after App Link attempt. Still provide package targeting + Play.
-            var path = u.pathname.replace(/^\//, '');
+            var path = u.pathname.replace(/^[/]/, '');
             return 'intent://' + path + '#Intent;scheme=sassytalk;package=com.sassyconsulting.sassytalkie;S.browser_fallback_url=' +
               encodeURIComponent('${PLAY_URL}') + ';end';
           } catch (e) {
