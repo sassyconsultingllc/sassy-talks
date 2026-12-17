@@ -44,6 +44,21 @@ class BleSignalingService(
 
         private const val OFFER_READ_RETRY_MS = 400L
         private const val OFFER_READ_MAX_ATTEMPTS = 10
+        /** requestMtu returned true but onMtuChanged never fires on some OEM
+         *  stacks; without this, discoverServices is never called. */
+        private const val MTU_CALLBACK_TIMEOUT_MS = 3_000L
+        private const val DISCOVERY_MAX_ATTEMPTS = 5
+        private const val SERVICE_ADD_MAX_ATTEMPTS = 3
+
+        /** Queued GATT ops per peer before sends start failing honestly. A
+         *  fragmented 130-byte frame at the 23-byte default MTU is 10 ops,
+         *  so this holds several whole frames plus heartbeat/ACK traffic. */
+        private const val GATT_OP_QUEUE_CAPACITY = 64
+        /** If a started op never calls back (seen on some OEM stacks), drop
+         *  it after this long instead of wedging the queue for the link. */
+        private const val GATT_OP_TIMEOUT_MS = 5_000L
+        private const val GATT_OP_RETRY_MS = 100L
+        private const val GATT_OP_MAX_START_ATTEMPTS = 50
 
         const val CMD_PTT_START: Byte = 0x01
         const val CMD_PTT_STOP: Byte = 0x02
@@ -92,6 +107,199 @@ class BleSignalingService(
      *  before peerGattClients is populated by the first STATE_CONNECTED callback. */
     private val connectingPeers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    // —— Per-connection GATT operation queue ——
+    // Android allows ONE outstanding GATT operation per connection. The old
+    // code set the shared characteristic value and called writeCharacteristic
+    // directly, so heartbeat / RECV_ACK / PTT frames collided, overwrote
+    // each other, or were refused while broadcastControl counted them as
+    // accepted. Every write/read/descriptor op now goes through the peer's
+    // queue and completes from its callback before the next op starts.
+
+    private sealed class GattOp(val label: String)
+    private class WriteOp(val bytes: ByteArray, label: String) : GattOp(label)
+    private class ReadOp(val charUuid: UUID, label: String) : GattOp(label)
+    private class DescriptorWriteOp(val charUuid: UUID, val value: ByteArray, label: String) : GattOp(label)
+
+    private class PeerLink(val gatt: BluetoothGatt) {
+        val queue = BoundedOpQueue<GattOp>(GATT_OP_QUEUE_CAPACITY)
+        /** Op handed to the stack (or waiting to be retried into it). */
+        var inFlight: GattOp? = null
+        /** True once the stack accepted [inFlight]; only then can its
+         *  callback complete it. */
+        var inFlightStarted: Boolean = false
+        var inFlightAttempts: Int = 0
+        /** Granted MTU for this connection; 23 until onMtuChanged. Frames
+         *  are fragmented to fit it (see GattControlFragmenter). */
+        @Volatile var mtu: Int = GattControlFragmenter.DEFAULT_MTU
+        var nextFragmentSeq: Int = 0
+    }
+
+    private val peerLinks = ConcurrentHashMap<String, PeerLink>()
+    /** Fragment reassembly per sending peer (client notifications and
+     *  server write requests alike). */
+    private val rxReassemblers = ConcurrentHashMap<String, GattControlReassembler>()
+
+    /** Feed one received PTT-characteristic write through reassembly.
+     *  Returns the complete frame, or null for an incomplete fragment. */
+    private fun reassemble(address: String, bytes: ByteArray): ByteArray? {
+        val reassembler = rxReassemblers.getOrPut(address) { GattControlReassembler() }
+        return synchronized(reassembler) {
+            reassembler.accept(bytes, android.os.SystemClock.elapsedRealtime())
+        }
+    }
+
+    /** Dispatch a complete control frame exactly as before fragmentation. */
+    private fun dispatchControlFrame(address: String, value: ByteArray) {
+        // Route through the general control-frame dispatcher, which
+        // authenticates. There is deliberately no legacy fallback:
+        // unauthenticated single-byte PTT_START/STOP/READY_ACK must not
+        // reach the Listener directly and hold/release the floor for
+        // anyone in BLE range. No dispatcher = drop.
+        val cb = controlFrameCallback
+        if (cb != null) {
+            cb(address, value)
+        } else {
+            Log.w(TAG, "Dropping control frame from $address: no dispatcher wired")
+        }
+    }
+
+    /**
+     * Queue [ops] for [address] atomically. True only when every op was
+     * queued; a full queue or a missing link returns false so callers never
+     * count a refused frame as accepted.
+     */
+    private fun enqueueOps(address: String, ops: List<GattOp>): Boolean {
+        val link = peerLinks[address] ?: return false
+        val queued = synchronized(link) { link.queue.offerAll(ops) }
+        if (!queued) {
+            Log.w(TAG, "GATT op queue full for $address — dropping ${ops.firstOrNull()?.label}")
+            return false
+        }
+        pumpOps(address, link)
+        return true
+    }
+
+    /** Start the head op if nothing is in flight. Safe from any thread. */
+    private fun pumpOps(address: String, link: PeerLink) {
+        val op: GattOp
+        synchronized(link) {
+            if (link.inFlight != null) return
+            op = link.queue.poll() ?: return
+            link.inFlight = op
+            link.inFlightStarted = false
+            link.inFlightAttempts = 0
+        }
+        startOp(address, link, op)
+    }
+
+    private fun startOp(address: String, link: PeerLink, op: GattOp) {
+        // The link may have been replaced or torn down while this op waited.
+        if (peerLinks[address] !== link) return
+        val service = link.gatt.getService(SERVICE_UUID)
+        val started = when (op) {
+            is WriteOp -> {
+                val char = service?.getCharacteristic(PTT_CHAR_UUID)
+                if (char == null) false else {
+                    // Setting the shared value is safe only here: the queue
+                    // guarantees no other op touches it until the callback.
+                    @Suppress("DEPRECATION")
+                    char.value = op.bytes
+                    @Suppress("DEPRECATION")
+                    link.gatt.writeCharacteristic(char)
+                }
+            }
+            is ReadOp -> {
+                val char = service?.getCharacteristic(op.charUuid)
+                if (char == null) false else link.gatt.readCharacteristic(char)
+            }
+            is DescriptorWriteOp -> {
+                val desc = service?.getCharacteristic(op.charUuid)?.getDescriptor(CCCD_UUID)
+                if (desc == null) false else {
+                    @Suppress("DEPRECATION")
+                    desc.value = op.value
+                    @Suppress("DEPRECATION")
+                    link.gatt.writeDescriptor(desc)
+                }
+            }
+        }
+        if (started) {
+            synchronized(link) { if (link.inFlight === op) link.inFlightStarted = true }
+            // Watchdog: a callback that never arrives must not wedge the
+            // queue (and every later heartbeat) for the life of the link.
+            handler.postDelayed({
+                val timedOut = synchronized(link) {
+                    if (link.inFlight === op && link.inFlightStarted) {
+                        link.inFlight = null
+                        link.inFlightStarted = false
+                        true
+                    } else false
+                }
+                if (timedOut) {
+                    Log.w(TAG, "GATT op ${op.label} for $address timed out — dropping it")
+                    pumpOps(address, link)
+                }
+            }, GATT_OP_TIMEOUT_MS)
+        } else {
+            // Refused (stack busy with an op outside this queue, e.g. service
+            // discovery) or characteristic gone. Retry briefly, then drop:
+            // the op stays inFlight so ordering is preserved meanwhile.
+            val attempts = synchronized(link) { ++link.inFlightAttempts }
+            handler.postDelayed({
+                val stillHead = synchronized(link) { link.inFlight === op && !link.inFlightStarted }
+                if (stillHead) {
+                    if (link.gatt.getService(SERVICE_UUID) == null || attempts >= GATT_OP_MAX_START_ATTEMPTS) {
+                        synchronized(link) { link.inFlight = null }
+                        Log.w(TAG, "GATT op ${op.label} for $address dropped after $attempts start attempts")
+                        pumpOps(address, link)
+                    } else {
+                        startOp(address, link, op)
+                    }
+                }
+            }, GATT_OP_RETRY_MS)
+        }
+    }
+
+    /** Complete the in-flight op from its GATT callback and start the next. */
+    private fun completeOp(address: String, kind: Class<out GattOp>, status: Int) {
+        val link = peerLinks[address] ?: return
+        val completed = synchronized(link) {
+            val op = link.inFlight
+            if (op != null && link.inFlightStarted && kind.isInstance(op)) {
+                link.inFlight = null
+                link.inFlightStarted = false
+                op
+            } else null
+        }
+        if (completed != null) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "GATT op ${completed.label} for $address failed status=$status")
+            }
+            pumpOps(address, link)
+        }
+    }
+
+    // —— GATT service / advertising lifecycle ——
+    // Advertising used to start immediately after addService, whose result
+    // was ignored: a peer could connect and discover before the service
+    // existed, get nothing, and wait forever. Advertising now waits for
+    // onServiceAdded (bounded retries, then degraded advertising anyway so
+    // the phone stays discoverable and the peer's discovery retry can win).
+    @Volatile private var serverStarted = false
+    @Volatile private var serviceReady = false
+    @Volatile private var advertiseWanted = false
+    @Volatile private var advertiseStartRequested = false
+    private var pendingService: BluetoothGattService? = null
+    private var serviceAddAttempts = 0
+    private var l2capCharacteristic: BluetoothGattCharacteristic? = null
+    /** Peers subscribed to L2CAP-offer notifications, by address. */
+    private val offerSubscribers = ConcurrentHashMap<String, BluetoothDevice>()
+
+    // —— Per-peer offer/discovery state (client side) ——
+    private val offerAttempts = ConcurrentHashMap<String, Int>()
+    private val offerTimerTokens = ConcurrentHashMap<String, Any>()
+    private val discoveryStarted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val discoveryAttempts = ConcurrentHashMap<String, Int>()
+
     // —— GATT Server (receives commands from peers) ——
 
     fun startServer() {
@@ -115,11 +323,21 @@ class BleSignalingService(
             BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
         )
 
+        // Read + notify: the PSM changes when the L2CAP accept loop
+        // re-listens, and existing clients must learn the new one instead
+        // of dialling the dead PSM until the BLE link drops.
         val l2capChar = BluetoothGattCharacteristic(
             L2CAP_CHAR_UUID,
-            BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ
         )
+        l2capChar.addDescriptor(
+            BluetoothGattDescriptor(
+                CCCD_UUID,
+                BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+            )
+        )
+        l2capCharacteristic = l2capChar
 
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         service.addCharacteristic(pttChar)
@@ -127,18 +345,89 @@ class BleSignalingService(
         service.addCharacteristic(l2capChar)
 
         gattServer = manager.openGattServer(context, gattServerCallback)
-        gattServer?.addService(service)
-
+        serverStarted = true
+        serviceReady = false
+        pendingService = service
+        serviceAddAttempts = 0
+        if (gattServer == null) {
+            Log.e(TAG, "openGattServer returned null — no GATT service to publish")
+            // Degraded: advertise anyway rather than stay undiscoverable.
+            serviceReady = true
+            maybeStartAdvertising()
+            return
+        }
+        addPendingService()
         Log.i(TAG, "GATT server started")
+    }
+
+    private fun addPendingService() {
+        val server = gattServer ?: return
+        val service = pendingService ?: return
+        serviceAddAttempts++
+        if (!server.addService(service)) {
+            Log.w(TAG, "addService refused (attempt $serviceAddAttempts)")
+            scheduleServiceAddRetry()
+        }
+        // Success is confirmed in onServiceAdded, which releases advertising.
+    }
+
+    private fun scheduleServiceAddRetry() {
+        if (serviceAddAttempts >= SERVICE_ADD_MAX_ATTEMPTS) {
+            Log.e(TAG, "GATT service never added — advertising degraded; peers will retry discovery")
+            serviceReady = true
+            maybeStartAdvertising()
+            return
+        }
+        handler.postDelayed({
+            if (!serviceReady) addPendingService()
+        }, 500L * serviceAddAttempts)
+    }
+
+    /**
+     * Our L2CAP PSM changed (listener opened, died, or re-listened on a new
+     * channel): push the current offer to every subscribed peer.
+     */
+    @Suppress("DEPRECATION")
+    fun notifyL2capOfferChanged() {
+        val server = gattServer ?: return
+        val char = l2capCharacteristic ?: return
+        if (offerSubscribers.isEmpty()) return
+        val value = (localL2capOffer?.invoke() ?: L2capOffer(0, 0L)).encode()
+        char.value = value
+        for ((address, device) in offerSubscribers) {
+            val ok = try {
+                server.notifyCharacteristicChanged(device, char, false)
+            } catch (e: Exception) {
+                Log.w(TAG, "Offer notify to $address failed: ${e.message}")
+                false
+            }
+            Log.d(TAG, "Offer notify to $address (ok=$ok)")
+        }
     }
 
     fun stopServer() {
         gattServer?.close()
         gattServer = null
+        serverStarted = false
+        serviceReady = false
+        pendingService = null
+        l2capCharacteristic = null
+        offerSubscribers.clear()
         Log.i(TAG, "GATT server stopped")
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
+
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.i(TAG, "GATT service added — advertising may start")
+                serviceReady = true
+                maybeStartAdvertising()
+            } else {
+                Log.w(TAG, "onServiceAdded failed status=$status")
+                scheduleServiceAddRetry()
+            }
+        }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -161,28 +450,13 @@ class BleSignalingService(
             offset: Int, value: ByteArray?
         ) {
             if (characteristic.uuid == PTT_CHAR_UUID && value != null && value.isNotEmpty()) {
-                // Route through the general control-frame dispatcher first (Task 2.2).
-                // The dispatcher handles legacy opcodes by calling the Listener methods,
-                // so we only fall back to direct Listener calls when no dispatcher is set.
-                val cb = controlFrameCallback
-                if (cb != null) {
-                    cb(device.address, value)
-                } else {
-                    // Legacy fallback — no dispatcher wired up yet
-                    when (value[0]) {
-                        CMD_PTT_START -> {
-                            Log.i(TAG, "\u2190 PTT_START from ${device.name ?: device.address}")
-                            listener?.onPttStartReceived(device.address)
-                        }
-                        CMD_PTT_STOP -> {
-                            Log.i(TAG, "\u2190 PTT_STOP from ${device.name ?: device.address}")
-                            listener?.onPttStopReceived(device.address)
-                        }
-                        CMD_READY_ACK -> {
-                            Log.i(TAG, "\u2190 READY_ACK from ${device.name ?: device.address}")
-                            listener?.onReadyAckReceived(device.address)
-                        }
-                    }
+                // Reassemble first: a fragment is not a frame and must never
+                // reach the dispatcher (auth would reject it and the real
+                // frame would be lost). Incomplete fragments are acked below
+                // like any other write; the sender's queue sends the rest.
+                val frame = reassemble(device.address, value)
+                if (frame != null && frame.isNotEmpty()) {
+                    dispatchControlFrame(device.address, frame)
                 }
             }
 
@@ -220,6 +494,15 @@ class BleSignalingService(
             if (descriptor.uuid == CCCD_UUID) {
                 descriptor.value = value
                 Log.d(TAG, "CCCD write from ${device.name ?: device.address}")
+                if (descriptor.characteristic?.uuid == L2CAP_CHAR_UUID) {
+                    val enabled = value != null &&
+                        value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    if (enabled) {
+                        offerSubscribers[device.address] = device
+                    } else {
+                        offerSubscribers.remove(device.address)
+                    }
+                }
             }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
@@ -230,9 +513,25 @@ class BleSignalingService(
     // —— BLE Advertising (makes us discoverable) ——
 
     fun startAdvertising() {
+        advertiseWanted = true
+        maybeStartAdvertising()
+    }
+
+    private fun maybeStartAdvertising() {
+        if (!advertiseWanted || advertiseStartRequested) return
+        if (serverStarted && !serviceReady) {
+            Log.i(TAG, "Advertising deferred until GATT service is added")
+            return
+        }
+        advertiseStartRequested = true
+        startAdvertisingNow()
+    }
+
+    private fun startAdvertisingNow() {
         advertiser = adapter.bluetoothLeAdvertiser
         if (advertiser == null) {
             Log.w(TAG, "BLE advertising not supported on this device")
+            advertiseStartRequested = false
             return
         }
 
@@ -257,6 +556,8 @@ class BleSignalingService(
     }
 
     fun stopAdvertising() {
+        advertiseWanted = false
+        advertiseStartRequested = false
         if (advertising.getAndSet(false)) {
             advertiser?.stopAdvertising(advertiseCallback)
             Log.i(TAG, "BLE advertising stopped")
@@ -272,6 +573,7 @@ class BleSignalingService(
         override fun onStartFailure(errorCode: Int) {
             Log.e(TAG, "BLE advertising failed: error $errorCode")
             advertising.set(false)
+            advertiseStartRequested = false
         }
     }
 
@@ -403,16 +705,28 @@ class BleSignalingService(
     }
 
     private fun writeBytes(gatt: BluetoothGatt, bytes: ByteArray, address: String): Boolean {
-        val service = gatt.getService(SERVICE_UUID)
-        val char = service?.getCharacteristic(PTT_CHAR_UUID)
-        if (char == null) {
+        val link = peerLinks[address]
+        if (link == null || link.gatt !== gatt) {
+            Log.w(TAG, "No GATT link for $address in writeBytes")
+            return false
+        }
+        if (gatt.getService(SERVICE_UUID)?.getCharacteristic(PTT_CHAR_UUID) == null) {
             Log.w(TAG, "PTT char not found for $address in writeBytes")
             return false
         }
-        char.value = bytes
-        val success = gatt.writeCharacteristic(char)
-        Log.d(TAG, "\u2192 writeBytes ${bytes.size}B to $address (success=$success)")
-        return success
+        // Fragment to the MTU this peer actually granted. A frame that fits
+        // goes out unfragmented, byte-identical to older builds; a frame
+        // that cannot be carried at all fails here instead of truncating.
+        val fragments = synchronized(link) {
+            GattControlFragmenter.fragment(bytes, link.mtu, link.nextFragmentSeq++)
+        }
+        if (fragments == null) {
+            Log.w(TAG, "Control frame ${bytes.size}B cannot fit MTU ${link.mtu} for $address — not sent")
+            return false
+        }
+        val queued = enqueueOps(address, fragments.map { WriteOp(it, "control ${it.size}B") })
+        Log.d(TAG, "\u2192 writeBytes ${bytes.size}B to $address as ${fragments.size} op(s) mtu=${link.mtu} queued=$queued")
+        return queued
     }
 
     private fun broadcastCommand(cmd: Byte, label: String) {
@@ -433,13 +747,111 @@ class BleSignalingService(
     }
 
     private fun writeCommand(gatt: BluetoothGatt, cmd: Byte, address: String, label: String) {
-        val service = gatt.getService(SERVICE_UUID)
-        val char = service?.getCharacteristic(PTT_CHAR_UUID)
-        if (char != null) {
-            char.value = byteArrayOf(cmd)
-            val success = gatt.writeCharacteristic(char)
-            Log.d(TAG, "\u2192 $label to $address (success=$success)")
+        // Legacy 1-byte commands ride the same queue: they used to overwrite
+        // the shared characteristic value of a sealed frame mid-flight.
+        val queued = enqueueOps(address, listOf(WriteOp(byteArrayOf(cmd), label)))
+        Log.d(TAG, "\u2192 $label to $address queued=$queued")
+    }
+
+
+    // —— Offer read / discovery lifecycle (client side) ——
+
+    /** Discover services once per connection; retries re-arm explicitly. */
+    private fun requestDiscovery(device: BluetoothDevice, gatt: BluetoothGatt) {
+        if (peerGattClients[device.address] !== gatt) return
+        if (!discoveryStarted.add(device.address)) return
+        if (!gatt.discoverServices()) {
+            Log.w(TAG, "discoverServices refused for ${device.address}")
+            scheduleDiscoveryRetry(device, gatt)
         }
+    }
+
+    private fun scheduleDiscoveryRetry(device: BluetoothDevice, gatt: BluetoothGatt) {
+        val attempt = (discoveryAttempts[device.address] ?: 0) + 1
+        discoveryAttempts[device.address] = attempt
+        if (attempt > DISCOVERY_MAX_ATTEMPTS) {
+            Log.w(TAG, "Service discovery never succeeded for ${device.address}")
+            discoveryStarted.remove(device.address)
+            l2capUnavailableCallback?.invoke(device)
+            return
+        }
+        // The service may simply not be added on the peer yet (its
+        // advertising raced its addService); rediscover instead of waiting
+        // forever on a connected-but-useless link.
+        handler.postDelayed({
+            discoveryStarted.remove(device.address)
+            requestDiscovery(device, gatt)
+        }, 500L shl (attempt - 1).coerceAtMost(3))
+    }
+
+    private fun scheduleOfferReread(device: BluetoothDevice, gatt: BluetoothGatt, delayMs: Long) {
+        val token = offerTimerTokens.getOrPut(device.address) { Any() }
+        handler.removeCallbacksAndMessages(token)
+        handler.postAtTime(
+            { readL2capOffer(device, gatt, 0) },
+            token,
+            android.os.SystemClock.uptimeMillis() + delayMs
+        )
+    }
+
+    /**
+     * One completed offer read (or a definitive missing characteristic).
+     * Transient outcomes retry with bounded backoff instead of marking the
+     * peer L2CAP-unsupported until link loss; after fallback a slow
+     * periodic re-read still picks up a late or changed PSM.
+     */
+    private fun handleOfferOutcome(
+        device: BluetoothDevice, gatt: BluetoothGatt,
+        outcome: OfferRetryPolicy.Outcome, offer: L2capOffer?
+    ) {
+        if (outcome == OfferRetryPolicy.Outcome.DIALABLE && offer != null) {
+            offerAttempts.remove(device.address)
+            l2capOfferCallback?.invoke(device, offer.psm, offer.nonce)
+            // Notify should report PSM changes; the slow re-read covers a
+            // failed subscription or a peer too old to notify.
+            scheduleOfferReread(device, gatt, OfferRetryPolicy.PERIODIC_REREAD_MS)
+            return
+        }
+        val attempt = (offerAttempts[device.address] ?: 0) + 1
+        offerAttempts[device.address] = attempt
+        val delay = OfferRetryPolicy.retryDelayMs(outcome, attempt)
+        if (delay != null) {
+            Log.i(TAG, "No usable L2CAP offer from ${device.address} yet ($outcome, attempt $attempt) — re-reading in ${delay}ms")
+            scheduleOfferReread(device, gatt, delay)
+        } else {
+            Log.i(TAG, "No usable L2CAP offer from ${device.address} ($outcome) — falling back, periodic re-read continues")
+            l2capUnavailableCallback?.invoke(device)
+            if (outcome != OfferRetryPolicy.Outcome.NO_CHARACTERISTIC) {
+                scheduleOfferReread(device, gatt, OfferRetryPolicy.PERIODIC_REREAD_MS)
+            }
+        }
+    }
+
+    /**
+     * Ask the peer which L2CAP channel carries its audio. A control write
+     * (heartbeat) may be in flight, in which case the stack refuses the
+     * read; retry briefly rather than lose the audio link. A completed
+     * read with psm=0/error is handled by [handleOfferOutcome].
+     */
+    private fun readL2capOffer(device: BluetoothDevice, gatt: BluetoothGatt, attempt: Int) {
+        if (peerGattClients[device.address] !== gatt) return // link went away
+        val char = gatt.getService(SERVICE_UUID)?.getCharacteristic(L2CAP_CHAR_UUID)
+        if (char == null) {
+            // Service table is complete once discovered: no characteristic
+            // means an older build, definitively.
+            handleOfferOutcome(device, gatt, OfferRetryPolicy.Outcome.NO_CHARACTERISTIC, null)
+            return
+        }
+        // Through the op queue: a control write in flight no longer
+        // refuses the read, it just runs first. Retry only covers a
+        // full queue / missing link.
+        if (enqueueOps(device.address, listOf(ReadOp(L2CAP_CHAR_UUID, "L2CAP offer read")))) return
+        if (attempt >= OFFER_READ_MAX_ATTEMPTS) {
+            Log.w(TAG, "L2CAP offer read never queued for ${device.address}")
+            handleOfferOutcome(device, gatt, OfferRetryPolicy.Outcome.READ_ERROR, null)
+            return
+        }
+        handler.postDelayed({ readL2capOffer(device, gatt, attempt + 1) }, OFFER_READ_RETRY_MS)
     }
 
     // —— Connect to a discovered peer's GATT server ——
@@ -456,6 +868,7 @@ class BleSignalingService(
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     peerGattClients[device.address] = gatt
+                    peerLinks[device.address] = PeerLink(gatt)
                     connectedPeers[device.address] = device
                     connectingPeers.remove(device.address)
                     // Sealed control frames are ~130 bytes; the default 23-byte
@@ -473,14 +886,35 @@ class BleSignalingService(
                     if (highPriority) gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                     if (!gatt.requestMtu(517)) {
                         Log.w(TAG, "requestMtu rejected for ${device.address} — discovering at default MTU")
-                        gatt.discoverServices()
+                        requestDiscovery(device, gatt)
+                    } else {
+                        // Some OEM stacks accept requestMtu and never call
+                        // onMtuChanged. Discover anyway after a timeout;
+                        // requestDiscovery is once-only, so a late MTU
+                        // callback cannot double-discover.
+                        handler.postDelayed({
+                            if (peerGattClients[device.address] === gatt &&
+                                !discoveryStarted.contains(device.address)
+                            ) {
+                                Log.w(TAG, "onMtuChanged never fired for ${device.address} — discovering at current MTU")
+                                requestDiscovery(device, gatt)
+                            }
+                        }, MTU_CALLBACK_TIMEOUT_MS)
                     }
 
                     Log.i(TAG, "GATT client connected to ${device.name ?: device.address}")
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     val wasLinked = peerGattClients.remove(device.address) != null
+                    peerLinks.remove(device.address)
+                    rxReassemblers.remove(device.address)
                     connectedPeers.remove(device.address)
                     connectingPeers.remove(device.address)
+                    offerAttempts.remove(device.address)
+                    discoveryStarted.remove(device.address)
+                    discoveryAttempts.remove(device.address)
+                    offerTimerTokens.remove(device.address)?.let {
+                        handler.removeCallbacksAndMessages(it)
+                    }
                     gatt.close()
 
                     listener?.onPeerLost(device.address)
@@ -495,88 +929,102 @@ class BleSignalingService(
             }
 
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                // Store the granted MTU: control frames are fragmented to
+                // fit it. The mtu argument is the current MTU even when the
+                // request itself failed, so store it either way.
+                peerLinks[device.address]?.mtu =
+                    mtu.coerceIn(GattControlFragmenter.DEFAULT_MTU, 517)
                 Log.i(TAG, "MTU changed to $mtu for ${gatt.device.address} (status=$status)")
-                gatt.discoverServices()
+                requestDiscovery(device, gatt)
+            }
+
+            @Deprecated("Deprecated in API 33; the framework still routes here")
+            override fun onCharacteristicWrite(
+                gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
+            ) {
+                completeOp(device.address, WriteOp::class.java, status)
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                if (status == BluetoothGatt.GATT_SUCCESS) {
-                    val svc = gatt.getService(SERVICE_UUID)
-                    if (svc != null) {
-                        Log.i(TAG, "BLE signaling channel ready with ${device.name ?: device.address}")
-
-                        // Enable notifications on PTT characteristic
-                        val pttChar = svc.getCharacteristic(PTT_CHAR_UUID)
-                        if (pttChar != null) {
-                            gatt.setCharacteristicNotification(pttChar, true)
-                            // Write CCCD descriptor to actually enable remote notifications
-                            val desc = pttChar.getDescriptor(CCCD_UUID)
-                            if (desc != null) {
-                                desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                // GATT runs one operation at a time: the offer
-                                // read is issued from onDescriptorWrite.
-                                if (gatt.writeDescriptor(desc)) return
-                            }
-                        }
-                        readL2capOffer(gatt, 0)
+                val svc = if (status == BluetoothGatt.GATT_SUCCESS) {
+                    gatt.getService(SERVICE_UUID)
+                } else null
+                if (svc == null) {
+                    // Peer advertised before its service was added, or the
+                    // discovery itself failed: retry bounded instead of
+                    // sitting connected with no offer and no fallback.
+                    Log.w(TAG, "Service discovery for ${device.address}: status=$status svc=${svc != null} — retrying")
+                    scheduleDiscoveryRetry(device, gatt)
+                    return
+                }
+                discoveryAttempts.remove(device.address)
+                Log.i(TAG, "BLE signaling channel ready with ${device.name ?: device.address}")
+                // Subscribe to PTT notifications and L2CAP-offer
+                // notifications (PSM changes). CCCD writes go through the
+                // per-connection op queue so they cannot collide with a
+                // control write; the offer read enqueues behind them.
+                val cccdOps = mutableListOf<GattOp>()
+                for (uuid in listOf(PTT_CHAR_UUID, L2CAP_CHAR_UUID)) {
+                    val char = svc.getCharacteristic(uuid)
+                    if (char != null && char.getDescriptor(CCCD_UUID) != null) {
+                        gatt.setCharacteristicNotification(char, true)
+                        cccdOps.add(
+                            DescriptorWriteOp(
+                                uuid,
+                                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE,
+                                "CCCD $uuid"
+                            )
+                        )
                     }
                 }
+                if (cccdOps.isNotEmpty()) enqueueOps(device.address, cccdOps)
+                readL2capOffer(device, gatt, 0)
             }
 
             override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                if (descriptor.uuid == CCCD_UUID) readL2capOffer(gatt, 0)
+                if (descriptor.uuid == CCCD_UUID) {
+                    completeOp(device.address, DescriptorWriteOp::class.java, status)
+                }
             }
 
             @Deprecated("Deprecated in API 33; the framework still routes here")
             override fun onCharacteristicRead(
                 gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
             ) {
+                completeOp(device.address, ReadOp::class.java, status)
                 if (characteristic.uuid != L2CAP_CHAR_UUID) return
-                val offer = if (status == BluetoothGatt.GATT_SUCCESS) L2capOffer.decode(characteristic.value) else null
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    handleOfferOutcome(device, gatt, OfferRetryPolicy.Outcome.READ_ERROR, null)
+                    return
+                }
+                val offer = L2capOffer.decode(characteristic.value)
                 if (offer != null && offer.dialable) {
-                    l2capOfferCallback?.invoke(device, offer.psm, offer.nonce)
+                    handleOfferOutcome(device, gatt, OfferRetryPolicy.Outcome.DIALABLE, offer)
                 } else {
-                    Log.i(TAG, "No usable L2CAP offer from ${device.address} (status=$status)")
-                    l2capUnavailableCallback?.invoke(device)
+                    // psm=0: peer published before its listener was up, or
+                    // it cannot listen (old Android). Transient until the
+                    // bounded retries say otherwise.
+                    handleOfferOutcome(device, gatt, OfferRetryPolicy.Outcome.NOT_LISTENING_YET, null)
                 }
-            }
-
-            /**
-             * Ask the peer which L2CAP channel carries its audio. A control
-             * write (heartbeat) may be in flight, in which case the stack
-             * refuses the read; retry briefly rather than lose the audio link.
-             */
-            private fun readL2capOffer(gatt: BluetoothGatt, attempt: Int) {
-                if (peerGattClients[device.address] !== gatt) return // link went away
-                val char = gatt.getService(SERVICE_UUID)?.getCharacteristic(L2CAP_CHAR_UUID)
-                if (char == null) {
-                    l2capUnavailableCallback?.invoke(device) // peer runs an older build
-                    return
-                }
-                if (gatt.readCharacteristic(char)) return
-                if (attempt >= OFFER_READ_MAX_ATTEMPTS) {
-                    Log.w(TAG, "L2CAP offer read never accepted for ${device.address}")
-                    l2capUnavailableCallback?.invoke(device)
-                    return
-                }
-                handler.postDelayed({ readL2capOffer(gatt, attempt + 1) }, OFFER_READ_RETRY_MS)
             }
 
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                if (characteristic.uuid == L2CAP_CHAR_UUID) {
+                    // Peer re-listened on a new PSM (or stopped listening).
+                    val offer = L2capOffer.decode(characteristic.value)
+                    if (offer != null && offer.dialable) {
+                        handleOfferOutcome(device, gatt, OfferRetryPolicy.Outcome.DIALABLE, offer)
+                    } else {
+                        handleOfferOutcome(device, gatt, OfferRetryPolicy.Outcome.NOT_LISTENING_YET, null)
+                    }
+                    return
+                }
                 if (characteristic.uuid == PTT_CHAR_UUID) {
                     val value = characteristic.value
                     if (value != null && value.isNotEmpty()) {
-                        // Route through the general control-frame dispatcher (Task 2.2).
-                        val cb = controlFrameCallback
-                        if (cb != null) {
-                            cb(device.address, value)
-                        } else {
-                            // Legacy fallback
-                            when (value[0]) {
-                                CMD_PTT_START -> listener?.onPttStartReceived(device.address)
-                                CMD_PTT_STOP -> listener?.onPttStopReceived(device.address)
-                                CMD_READY_ACK -> listener?.onReadyAckReceived(device.address)
-                            }
+                        val frame = reassemble(device.address, value)
+                        if (frame != null && frame.isNotEmpty()) {
+                            dispatchControlFrame(device.address, frame)
                         }
                     }
                 }
@@ -625,8 +1073,14 @@ class BleSignalingService(
         }
 
         peerGattClients.clear()
+        peerLinks.clear()
+        rxReassemblers.clear()
         connectedPeers.clear()
         connectingPeers.clear()
+        offerAttempts.clear()
+        offerTimerTokens.clear()
+        discoveryStarted.clear()
+        discoveryAttempts.clear()
         stopServer()
     }
 }
