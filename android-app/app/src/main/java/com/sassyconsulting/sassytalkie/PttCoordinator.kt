@@ -1275,7 +1275,7 @@ class PttCoordinator(
      * Central TLV dispatcher. Called by BleSignalingService for every raw byte array
      * received on the PTT characteristic — both legacy single-byte commands and new TLV frames.
      *
-     * Legacy opcodes 0x01–0x05: delegate to existing Listener methods.
+     * Legacy opcodes 0x01-0x05: dropped (unauthenticated, unsealable).
      * OP_HEARTBEAT (0x10):       update liveness, check epoch, echo back.
      * OP_CAPABILITIES (0x13):    store peer caps.
      * Other new opcodes:         no-op for now (later phases add handlers).
@@ -1290,56 +1290,54 @@ class PttCoordinator(
             ControlFrame.decode(bytes)?.let { handlePartnerOffline(it.payload) }
             return
         }
-        val verified = if (outerOpcode >= 0x10) {
-            if (outerOpcode != (ControlFrame.OP_AUTHENTICATED.toInt() and 0xff)) {
-                Log.w(TAG, "Rejected unauthenticated control opcode=0x${outerOpcode.toString(16)} from $peerId")
-                try { onEmergencyAudit?.invoke("control_rejected", "reason=unauthenticated opcode=$outerOpcode") } catch (_: Throwable) {}
-                return
-            }
-            AuthenticatedControlPlane.open(bytes) ?: run {
-                Log.w(TAG, "Rejected forged, stale, replayed, or wrong-room control from $peerId")
-                try { onEmergencyAudit?.invoke("control_rejected", "reason=auth_or_replay") } catch (_: Throwable) {}
-                return
-            }
-        } else {
-            null // Legacy BLE hints remain non-privileged compatibility signals.
+        // Legacy single-byte opcodes (< 0x10) are unauthenticated and
+        // cannot be sealed into the envelope. They used to be accepted as
+        // "non-privileged hints", but PTT_START held the floor, PTT_STOP
+        // released it, and READY_ACK inflated the ACK count — anyone in
+        // BLE range could do all three. Drop them. Upgraded peers send
+        // sealed PTT_START_V2 / PTT_STOP_V2 for the floor; READY_ACK has
+        // no sealed equivalent and the press path already proceeds after
+        // its timeout without ACKs.
+        if (!LegacyControlPolicy.accept(outerOpcode)) {
+            Log.w(TAG, "Rejected legacy unauthenticated control opcode=0x${outerOpcode.toString(16)} from $peerId")
+            try { onEmergencyAudit?.invoke("control_rejected", "reason=legacy_opcode opcode=$outerOpcode") } catch (_: Throwable) {}
+            return
+        }
+        if (outerOpcode != (ControlFrame.OP_AUTHENTICATED.toInt() and 0xff)) {
+            Log.w(TAG, "Rejected unauthenticated control opcode=0x${outerOpcode.toString(16)} from $peerId")
+            try { onEmergencyAudit?.invoke("control_rejected", "reason=unauthenticated opcode=$outerOpcode") } catch (_: Throwable) {}
+            return
+        }
+        val verified = AuthenticatedControlPlane.open(bytes) ?: run {
+            Log.w(TAG, "Rejected forged, stale, replayed, or wrong-room control from $peerId")
+            try { onEmergencyAudit?.invoke("control_rejected", "reason=auth_or_replay") } catch (_: Throwable) {}
+            return
         }
         // Our own frames can come back to us (relay catch-up replay, a second
         // socket). Treated as a peer, they flipped "peer epoch changed" every
         // couple of seconds, raised concurrent-floor denials against
         // ourselves and fed us our own EOT_ACKs.
-        if (verified != null && selfPeerId.isNotEmpty() && verified.senderId == selfPeerId) {
+        if (selfPeerId.isNotEmpty() && verified.senderId == selfPeerId) {
             return
         }
-        val authenticatedBytes = verified?.innerFrame ?: bytes
-        val authenticatedPeerId = verified?.let { "auth:${it.senderId}" } ?: peerId
+        val authenticatedBytes = verified.innerFrame
+        val authenticatedPeerId = "auth:${verified.senderId}"
         val viaBle = !peerId.startsWith("relay")
-        if (verified != null && viaBle) bleRouteByPeerId[authenticatedPeerId] = peerId
+        if (viaBle) bleRouteByPeerId[authenticatedPeerId] = peerId
         val frame = ControlFrame.decode(authenticatedBytes) ?: return
+        // Defense in depth: a room member hand-crafting an envelope around
+        // a legacy inner opcode gets the same drop as a raw legacy frame.
+        if (!LegacyControlPolicy.accept(frame.opcode.toInt() and 0xff)) {
+            Log.w(TAG, "Rejected sealed legacy inner opcode from $peerId")
+            return
+        }
 
         when (frame.opcode) {
-            // Legacy opcodes — delegate to existing handler methods (Listener contract preserved)
-            ControlFrame.OP_PTT_START -> {
-                Log.d(TAG, "onControlFrame: PTT_START from $peerId")
-                onPttStartReceived(authenticatedPeerId)
-            }
-            ControlFrame.OP_PTT_STOP -> {
-                Log.d(TAG, "onControlFrame: PTT_STOP from $peerId")
-                onPttStopReceived(authenticatedPeerId)
-            }
             ControlFrame.OP_PTT_START_V2 -> {
                 Log.d(TAG, "onControlFrame: PTT_START_V2 from $peerId")
                 handlePttStartV2(authenticatedPeerId, frame.payload)
             }
-            ControlFrame.OP_READY_ACK -> {
-                Log.d(TAG, "onControlFrame: READY_ACK from $peerId")
-                onReadyAckReceived(authenticatedPeerId)
-            }
-            ControlFrame.OP_PING, ControlFrame.OP_CHANNEL_SYNC -> {
-                // Handled elsewhere or no-op
-            }
-
-            // New TLV opcodes
+            // TLV opcodes (all authenticated above)
             ControlFrame.OP_HEARTBEAT -> handleHeartbeat(authenticatedPeerId, frame.payload, viaBle)
             ControlFrame.OP_RECV_ACK -> handleRecvAck(authenticatedPeerId, frame.payload)
             ControlFrame.OP_CAPABILITIES -> handleCapabilities(authenticatedPeerId, frame.payload)
