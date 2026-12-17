@@ -89,11 +89,15 @@ class MainActivity : ComponentActivity() {
     // onCreate, armed in onStart, disarmed in onStop.
     private val hardwarePtt: HardwarePttController by lazy { HardwarePttController(this) }
 
-    // Hard gate: the radio cannot function without mic (PTT) and camera (QR pairing).
+    // Hard gate: only the mic. CAMERA is for QR pairing only and the
+    // manifest declares uses-feature camera required=false, so denying it
+    // (or having no camera) must not block the radio/session.
     private val corePermissions: Array<String> = arrayOf(
         Manifest.permission.RECORD_AUDIO,
-        Manifest.permission.CAMERA,
     )
+
+    /** Observable so QR UI can explain unavailability instead of failing. */
+    val cameraGranted = mutableStateOf(false)
 
     // Requested alongside the core set but NOT required to proceed: Bluetooth
     // transport (12+ trio; pre-12 BLE scan legally needs location) and the
@@ -116,6 +120,8 @@ class MainActivity : ComponentActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 perms.add(Manifest.permission.POST_NOTIFICATIONS)
             }
+            // QR pairing only; requested once alongside the rest, never gating.
+            perms.add(Manifest.permission.CAMERA)
             return perms.toTypedArray()
         }
 
@@ -133,6 +139,7 @@ class MainActivity : ComponentActivity() {
         // A permanently-denied permission resolves instantly, so a re-request
         // here loops forever and ANRs. The gate screen button is the retry path.
         permissionsGranted.value = coreGranted()
+        cameraGranted.value = isGranted(Manifest.permission.CAMERA)
         if (!isGranted(Manifest.permission.RECORD_AUDIO)) {
             walkieService.value?.pttCoordinator?.forceStop("microphone-permission-denied")
                 ?: SassyTalkNative.pttStop()
@@ -288,7 +295,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // Re-evaluate after a round-trip through the system Settings page —
-        // the permission gate must clear the moment mic + camera are granted.
+        // the permission gate must clear the moment the mic is granted.
+        cameraGranted.value = isGranted(Manifest.permission.CAMERA)
         if (!permissionsGranted.value && coreGranted()) {
             permissionsGranted.value = true
         }
@@ -430,6 +438,7 @@ class MainActivity : ComponentActivity() {
         if (coreGranted()) {
             Log.i(TAG, "Core permissions granted")
             permissionsGranted.value = true
+            cameraGranted.value = isGranted(Manifest.permission.CAMERA)
             // First run: still surface the optional dialogs (BT, notifications)
             // once so those features work out of the box. Safe — the callback
             // never re-requests, and the app is already past the gate.
