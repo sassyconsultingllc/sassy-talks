@@ -134,6 +134,29 @@ fun MainScreen(
     // RFCOMM still dialing after BLE sighting
     val linkingBluetooth by (walkieService?.pttCoordinator?.linkingBluetooth ?: falseFallback).collectAsState()
 
+    // Android 7-9 / unsupported-peer BT explanation (messaging only).
+    val btPeerUnsupportedFallback = remember {
+        kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+    }
+    val btPeerUnsupportedSinceMs by (
+        walkieService?.pttCoordinator?.btPeerUnsupportedSinceMs ?: btPeerUnsupportedFallback
+    ).collectAsState()
+    var btNoticeDismissed by remember {
+        mutableStateOf(settingsPrefs.getBoolean("bt_direct_notice_dismissed", false))
+    }
+    var btNoticeNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(btPeerUnsupportedSinceMs) {
+        while (btPeerUnsupportedSinceMs != null) {
+            btNoticeNowMs = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+    val btDirectState = com.sassyconsulting.sassytalkie.BtDirectSupport.evaluate(
+        sdkInt = android.os.Build.VERSION.SDK_INT,
+        peerUnsupportedSinceMs = btPeerUnsupportedSinceMs,
+        nowMs = btNoticeNowMs,
+    )
+
     // Talk-over indicator (Task 6.2)
     val peerSpeaking by (walkieService?.pttCoordinator?.peerSpeaking ?: falseFallback).collectAsState()
 
@@ -531,6 +554,49 @@ fun MainScreen(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+
+        // Bluetooth direct-audio floor explanation: Android 7-9 phones and
+        // unsupported peers cannot form the unpaired L2CAP link. Say so and
+        // steer to relay / system-Bluetooth pre-pairing instead of silence.
+        if (!btNoticeDismissed &&
+            com.sassyconsulting.sassytalkie.BtDirectSupport.shouldExplain(btDirectState)
+        ) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF263238)),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
+                    Text(
+                        text = "Bluetooth direct audio needs Android 10+ on both phones, " +
+                            "or phones paired in system Bluetooth settings first. Relay still works.",
+                        fontSize = 12.sp,
+                        color = TextGray,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = {
+                            try {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        android.provider.Settings.ACTION_BLUETOOTH_SETTINGS
+                                    )
+                                )
+                            } catch (_: Exception) { /* no settings activity: relay still works */ }
+                        }) { Text("Bluetooth settings", fontSize = 12.sp, color = TealLight) }
+                        TextButton(onClick = {
+                            btNoticeDismissed = true
+                            settingsPrefs.edit()
+                                .putBoolean("bt_direct_notice_dismissed", true).apply()
+                        }) { Text("Dismiss", fontSize = 12.sp, color = TextMuted) }
+                    }
+                }
+            }
         }
 
         // Stale-peer banner (Task 6.2)
