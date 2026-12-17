@@ -614,7 +614,7 @@ class PttCoordinator(
                 if (needLink) {
                     for (device in blePeers) {
                         if (!bt.isConnectedTo(device.address)) {
-                            Log.i(TAG, "RFCOMM retry → ${device.name ?: device.address}")
+                            Log.i(TAG, "RFCOMM retry → ${device.safeName()}")
                             bt.connectDevice(device)
                         }
                     }
@@ -1111,7 +1111,7 @@ class PttCoordinator(
     }
 
     override fun onPeerDiscovered(device: android.bluetooth.BluetoothDevice) {
-        Log.i(TAG, "Peer discovered: ${device.name ?: device.address}")
+        Log.i(TAG, "Peer discovered: ${device.safeName()}")
         // Auto-connect RFCOMM data channel when BLE peer found
         if (btTransport?.isConnectedTo(device.address) != true) {
             btTransport?.connectDevice(device)
