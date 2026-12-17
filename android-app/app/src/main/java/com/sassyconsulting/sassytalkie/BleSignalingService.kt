@@ -161,28 +161,16 @@ class BleSignalingService(
             offset: Int, value: ByteArray?
         ) {
             if (characteristic.uuid == PTT_CHAR_UUID && value != null && value.isNotEmpty()) {
-                // Route through the general control-frame dispatcher first (Task 2.2).
-                // The dispatcher handles legacy opcodes by calling the Listener methods,
-                // so we only fall back to direct Listener calls when no dispatcher is set.
+                // Route through the general control-frame dispatcher, which
+                // authenticates. There is deliberately no legacy fallback:
+                // unauthenticated single-byte PTT_START/STOP/READY_ACK used
+                // to reach the Listener directly here and hold/release the
+                // floor for anyone in BLE range. No dispatcher = drop.
                 val cb = controlFrameCallback
                 if (cb != null) {
                     cb(device.address, value)
                 } else {
-                    // Legacy fallback — no dispatcher wired up yet
-                    when (value[0]) {
-                        CMD_PTT_START -> {
-                            Log.i(TAG, "\u2190 PTT_START from ${device.name ?: device.address}")
-                            listener?.onPttStartReceived(device.address)
-                        }
-                        CMD_PTT_STOP -> {
-                            Log.i(TAG, "\u2190 PTT_STOP from ${device.name ?: device.address}")
-                            listener?.onPttStopReceived(device.address)
-                        }
-                        CMD_READY_ACK -> {
-                            Log.i(TAG, "\u2190 READY_ACK from ${device.name ?: device.address}")
-                            listener?.onReadyAckReceived(device.address)
-                        }
-                    }
+                    Log.w(TAG, "Dropping control frame from ${device.address}: no dispatcher wired")
                 }
             }
 
@@ -566,17 +554,15 @@ class BleSignalingService(
                 if (characteristic.uuid == PTT_CHAR_UUID) {
                     val value = characteristic.value
                     if (value != null && value.isNotEmpty()) {
-                        // Route through the general control-frame dispatcher (Task 2.2).
+                        // Route through the general control-frame dispatcher,
+                        // which authenticates. No legacy fallback (see the
+                        // GATT-server write path): unauthenticated single-byte
+                        // commands must not reach the Listener.
                         val cb = controlFrameCallback
                         if (cb != null) {
                             cb(device.address, value)
                         } else {
-                            // Legacy fallback
-                            when (value[0]) {
-                                CMD_PTT_START -> listener?.onPttStartReceived(device.address)
-                                CMD_PTT_STOP -> listener?.onPttStopReceived(device.address)
-                                CMD_READY_ACK -> listener?.onReadyAckReceived(device.address)
-                            }
+                            Log.w(TAG, "Dropping control frame from ${device.address}: no dispatcher wired")
                         }
                     }
                 }
