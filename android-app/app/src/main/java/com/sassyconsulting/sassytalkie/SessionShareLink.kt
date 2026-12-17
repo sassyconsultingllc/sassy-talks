@@ -44,7 +44,7 @@ object SessionShareLink {
      * Custom scheme that opens the app directly, no App Links verification
      * required. Primary scheme for newly minted invites.
      */
-    const val APP_SCHEME = "sassy-talks"
+    const val APP_SCHEME = InviteLink.APP_SCHEME
 
     /**
      * Previous scheme, still accepted on the way IN.
@@ -55,18 +55,15 @@ object SessionShareLink {
      * comparison, and the manifest registers both filters for the same reason.
      * New links are minted with [APP_SCHEME] only.
      */
-    const val LEGACY_APP_SCHEME = "sassytalk"
+    const val LEGACY_APP_SCHEME = InviteLink.LEGACY_APP_SCHEME
 
     /** True for either the current or the legacy app scheme. */
-    fun isAppScheme(scheme: String?): Boolean =
-        scheme == APP_SCHEME || scheme == LEGACY_APP_SCHEME
+    fun isAppScheme(scheme: String?): Boolean = InviteLink.isAppScheme(scheme)
 
     private const val GCM_TAG_BITS = 128
     private const val IV_LEN = 12
     private val JSON_MEDIA = "application/json".toMediaType()
     private val OCTET_MEDIA = "application/octet-stream".toMediaType()
-    // The worker's share id is base64url, 16–64 chars (see share.js ID_RE).
-    private val SHARE_ID_RE = Regex("^[A-Za-z0-9_-]{16,64}$")
 
     private val http: OkHttpClient by lazy {
         RelayTlsPins.apply(
@@ -91,7 +88,11 @@ object SessionShareLink {
             val ttlSec: Int = 0,
             val json: String = "",
         ) : Result()
-        data class Err(val message: String) : Result()
+        data class Err(
+            val message: String,
+            /** Recipient-facing category; AppNavigation renders InviteLink copy for it. */
+            val failure: InviteLink.Failure = InviteLink.Failure.Unknown,
+        ) : Result()
     }
 
     /**
@@ -210,32 +211,12 @@ object SessionShareLink {
         }
     }
 
-    private fun isInviteUri(uri: Uri): Boolean {
-        if (isAppScheme(uri.scheme) && uri.host == "v") {
-            val id = (uri.path ?: "").removePrefix("/")
-            return SHARE_ID_RE.matches(id)
-        }
-        return uri.scheme == "https" &&
-            uri.host == "relay.sassyconsultingllc.com" &&
-            (uri.path ?: "").startsWith("/v/")
-    }
-
-    private fun parseInviteParts(uri: Uri): Pair<String, String>? {
-        val id = when {
-            isAppScheme(uri.scheme) && uri.host == "v" ->
-                (uri.path ?: "").removePrefix("/")
-            uri.scheme == "https" && uri.host == "relay.sassyconsultingllc.com" ->
-                (uri.path ?: "").removePrefix("/v/")
-            else -> return null
-        }
-        if (!SHARE_ID_RE.matches(id)) return null
-        val key = uri.fragment?.takeIf { it.isNotEmpty() } ?: return null
-        return id to key
-    }
+    private fun isInviteUri(uri: Uri): Boolean =
+        InviteLink.isInviteShape(uri.toString())
 
     /**
      * Parse a pasted invite URL string. Convenience wrapper around
-     * [importFromShareUri] for the Enter Code tab and clipboard paste paths.
+     * [importFromShareUri] for manually entered invite text.
      */
     fun importFromShareText(text: String): Result {
         // A pasted invite can arrive with surrounding text or a second line
@@ -258,27 +239,38 @@ object SessionShareLink {
      * session. Removed.
      */
     fun importFromShareUri(uri: Uri): Result {
-        if (!isInviteUri(uri)) return Result.Err("Unrecognized share URL")
         // A missing #fragment is the "key was stripped" case (some launchers and
-        // link handlers drop it). Report it distinctly — AppNavigation matches
-        // the word "fragment" to show the paste-the-whole-link recovery and
-        // bounce to Enter Code — instead of the generic "Malformed share link".
-        if (uri.fragment.isNullOrEmpty()) {
-            return Result.Err("Invite link is missing its key fragment")
+        // link handlers drop it). It is reported as its own failure so the UI can
+        // say the link arrived incomplete and ask for a fresh invite — there is
+        // no copy/paste recovery step for the recipient.
+        val (id, keyB64) = when (val parsed = InviteLink.parse(uri.toString())) {
+            is InviteLink.ParseResult.Valid -> parsed.id to parsed.key
+            is InviteLink.ParseResult.MissingKey -> return Result.Err(
+                "Invite link is missing its key fragment",
+                InviteLink.Failure.MissingKey,
+            )
+            InviteLink.ParseResult.Malformed -> return Result.Err(
+                "Malformed share link",
+                InviteLink.Failure.Malformed,
+            )
+            InviteLink.ParseResult.NotInvite -> return Result.Err(
+                "Unrecognized share URL",
+                InviteLink.Failure.Malformed,
+            )
         }
-        val (id, keyB64) = parseInviteParts(uri)
-            ?: return Result.Err("Malformed share link")
 
         val keyBytes = try {
                 Base64.decode(keyB64, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
             } catch (t: Throwable) {
-                return Result.Err("Invalid key encoding")
+                return Result.Err("Invalid key encoding", InviteLink.Failure.Malformed)
             }
             // Single wipe point: every exit below (including non-local returns
             // from inside `use {}`) runs the finally, so the AES key is always
             // cleared from the heap without a fill(0) scattered at each return.
             try {
-                if (keyBytes.size != 32) return Result.Err("Key must be 32 bytes")
+                if (keyBytes.size != 32) {
+                    return Result.Err("Key must be 32 bytes", InviteLink.Failure.Malformed)
+                }
 
                 val fetchReq = Request.Builder()
                     .url("$RELAY_BASE/share/$id")
@@ -287,17 +279,35 @@ object SessionShareLink {
 
                 val blob: ByteArray = try {
                     http.newCall(fetchReq).execute().use { resp ->
-                        if (resp.code == 404) return Result.Err("Invite already used or expired")
-                        if (resp.code == 429) return Result.Err("Too many requests; try later")
-                        if (!resp.isSuccessful) return Result.Err("Server returned HTTP ${resp.code}")
+                        if (resp.code == 404) {
+                            return Result.Err(
+                                "Invite already used or expired",
+                                InviteLink.Failure.ExpiredOrUsed,
+                            )
+                        }
+                        if (resp.code == 429) {
+                            return Result.Err(
+                                "Too many requests; try later",
+                                InviteLink.Failure.RateLimited,
+                            )
+                        }
+                        if (!resp.isSuccessful) {
+                            return Result.Err(
+                                "Server returned HTTP ${resp.code}",
+                                InviteLink.Failure.Server,
+                            )
+                        }
                         resp.body?.bytes() ?: ByteArray(0)
                     }
                 } catch (t: Throwable) {
-                    return Result.Err("Network error: ${t.message}")
+                    return Result.Err("Network error: ${t.message}", InviteLink.Failure.Network)
                 }
                 // blob = IV ‖ ciphertext+tag. Need at least IV + a GCM tag (16 bytes).
                 if (blob.size <= IV_LEN + 16) {
-                    return Result.Err("Server response missing ciphertext")
+                    return Result.Err(
+                        "Server response missing ciphertext",
+                        InviteLink.Failure.Server,
+                    )
                 }
 
                 val plain = try {
@@ -311,7 +321,10 @@ object SessionShareLink {
                     )
                     String(cipher.doFinal(ct), Charsets.UTF_8)
                 } catch (t: Throwable) {
-                    return Result.Err("Decryption failed (key wrong or payload tampered)")
+                    return Result.Err(
+                        "Decryption failed (key wrong or payload tampered)",
+                        InviteLink.Failure.DecryptFailed,
+                    )
                 }
 
                 return Result.Ok(url = uri.toString(), httpsUrl = "", json = plain)

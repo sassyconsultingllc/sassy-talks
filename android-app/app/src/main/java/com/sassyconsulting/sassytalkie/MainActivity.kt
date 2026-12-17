@@ -69,6 +69,9 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
+
+        /** Intent extra carrying the invite key for the page's intent:// fallback. */
+        const val EXTRA_INVITE_KEY = "invite_key"
     }
 
     // Observable state that AppNavigation reads
@@ -343,15 +346,21 @@ class MainActivity : ComponentActivity() {
         if (i?.action != Intent.ACTION_VIEW) return
         // Prefer dataString — it preserves the #fragment on some Android builds
         // where Intent.getData() drops it during App Link dispatch.
-        val raw = i.dataString ?: i.data?.toString() ?: return
-        val uri = Uri.parse(raw)
-        val ok = (uri.scheme == "https" &&
-            uri.host == "relay.sassyconsultingllc.com" &&
-            (uri.path ?: "").startsWith("/v/")) ||
-            (SessionShareLink.isAppScheme(uri.scheme) &&
-                uri.host == "v" &&
-                (uri.path ?: "").length > 1)
-        if (ok) pendingShareUri.value = uri
+        var raw = i.dataString ?: i.data?.toString() ?: return
+        // The invite page's intent:// fallback cannot carry a #fragment (the
+        // intent grammar claims it), so it passes the key as an extra instead.
+        // Re-attach it here so the rest of the pipeline sees one invite shape.
+        val extraKey = i.getStringExtra(EXTRA_INVITE_KEY)?.takeIf { it.isNotEmpty() }
+        if (extraKey != null && !raw.contains('#')) {
+            raw = "$raw#$extraKey"
+        }
+        // Capture every invite-shaped tap, including broken ones (stripped key,
+        // mangled id): AppNavigation explains those in a dialog. Silently
+        // ignoring them would leave the recipient on a screen with no idea the
+        // invite failed, and no copy/paste step exists to fall back on.
+        if (InviteLink.isInviteShape(raw)) {
+            pendingShareUri.value = Uri.parse(raw)
+        }
     }
 
     /**

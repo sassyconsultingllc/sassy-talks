@@ -11,8 +11,12 @@
  * AndroidManifest pathPrefix "/v/"), so a tap opens SassyTalk directly and this
  * page is never seen. This route is the FALLBACK for everyone else: a recipient
  * without the app installed (iOS, desktop, or any browser, or an Android device
- * where link handling is disabled) would otherwise hit a bare 404. Instead they
- * get a chooser: "Open in SassyTalk" (if installed) + install links.
+ * where link handling is disabled) would otherwise hit a bare 404. Instead the
+ * page opens the app itself (Android auto-attempt: custom scheme, then a
+ * package-targeted intent whose Play fallback covers "not installed"), checks
+ * invite expiry with a non-burning HEAD /share/<id>, and otherwise offers
+ * install links. There is no copy/paste step anywhere in this flow: after
+ * installing, tapping the original invite link again lands in the room.
  *
  * Privacy invariant — this route NEVER touches the share blob:
  *   - The decryption key lives only in the URL #fragment, which browsers never
@@ -45,9 +49,21 @@ export function handleViewerRoute(request, url) {
 
   const id = path.slice("/v/".length);
   if (!ID_RE.test(id)) {
-    return new Response("Not found", {
+    // A mangled invite is still a person holding a dead link: explain it and
+    // give them the install path instead of a bare 404 dead end. Status stays
+    // 404 so scanners/crawlers see no live resource here.
+    return new Response(INVALID_HTML, {
       status: 404,
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; " +
+          "form-action 'none'; frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+      },
     });
   }
 
@@ -58,13 +74,14 @@ export function handleViewerRoute(request, url) {
       // Static for every id — safe to cache. Short TTL so a copy/UX tweak rolls
       // out quickly.
       "Cache-Control": "public, max-age=300",
-      // Lock the page down: no network egress is permitted at all, so even a
-      // hypothetical injection can't exfiltrate the fragment key.
+      // Lock the page down: the only network egress is the same-origin HEAD
+      // expiry check (which carries the id, never the fragment key), so even a
+      // hypothetical injection can't exfiltrate the key.
       "Content-Security-Policy":
         "default-src 'none'; " +
         "style-src 'unsafe-inline' https://fonts.googleapis.com; " +
         "font-src https://fonts.gstatic.com; " +
-        "script-src 'unsafe-inline'; " +
+        "script-src 'unsafe-inline'; connect-src 'self'; " +
         "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
@@ -159,12 +176,17 @@ const LANDING_HTML = `<!DOCTYPE html>
     font-family: inherit;
   }
   .btn[aria-disabled="true"] { opacity: 0.4; pointer-events: none; }
-  .paste-hint {
+  .status {
     margin-top: 1rem;
     color: var(--text-secondary);
-    font-size: 0.82rem;
+    font-size: 0.88rem;
     line-height: 1.45;
-    text-align: left;
+  }
+  .install-note {
+    margin-top: 0.75rem;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    line-height: 1.45;
   }
   .apk { display: inline-block; margin-top: 0.5rem; font-size: 0.85rem; color: var(--text-tertiary); }
   .apk a { color: var(--accent-primary); text-decoration: none; }
@@ -192,22 +214,19 @@ const LANDING_HTML = `<!DOCTYPE html>
   <main class="card">
     <div class="logo"><span class="logo-icon">📡</span><span>SassyTalk</span></div>
 
-    <div id="warn" class="warn">
-      This invite link is incomplete — it's missing the part after <code>#</code>.
-      Ask the sender to copy and share the whole link again.
-    </div>
+    <div id="warn" class="warn" role="alert"></div>
 
     <h1>You've been invited</h1>
     <p class="sub">Open this encrypted, one-time session invite in the SassyTalk app.</p>
 
     <a id="open" class="btn btn-primary" href="#">Open in SassyTalk</a>
-    <button id="copy" type="button" class="btn btn-secondary">Copy invite link</button>
     <a class="btn btn-secondary" href="${PLAY_URL}">Get SassyTalk for Android</a>
     <span class="apk">Sideloading? <a href="${APK_URL}">Download the APK</a></span>
 
-    <p id="paste-hint" class="paste-hint" style="display:none">
-      Link won't open the app? Copy it above, then in SassyTalk go to
-      <strong>Authenticate → Enter Code</strong> and paste the full link.
+    <p id="status" class="status" aria-live="polite"></p>
+    <p class="install-note">
+      New here? Install SassyTalk, then tap your invite link again — it opens
+      straight into the room. There is no code to enter.
     </p>
 
     <p class="note">
@@ -225,111 +244,156 @@ const LANDING_HTML = `<!DOCTYPE html>
       // The full deep link (including the #key fragment) only exists in the
       // browser's address bar — reconstruct it client-side.
       var open = document.getElementById('open');
-      var copyBtn = document.getElementById('copy');
-      var pasteHint = document.getElementById('paste-hint');
+      var warn = document.getElementById('warn');
+      var status = document.getElementById('status');
       var hash = location.hash || '';
       var hasKey = hash.length > 1; // more than a bare '#'
       var fullUrl = location.href;
+      var isAndroid = /Android/i.test(navigator.userAgent || '');
+      var stillHere = true;
+      var inviteLive = true;
 
-      function appLinkUrl(href) {
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) stillHere = false;
+      });
+
+      function inviteId() {
         try {
-          var u = new URL(href);
-          // u.pathname is already "/v/<id>"; the scheme host is "v", so append
-          // only the "/<id>" part — strip the leading "/v" or we'd emit the
-          // doubled "sassy-talks://v/v/<id>" that the app rejects. The #fragment
-          // (the AES key) MUST survive: the custom-scheme intent-filter delivers
-          // the whole URL to MainActivity, which reads dataString incl. fragment.
-          //
-          // Scheme is sassy-talks:// as of 3.1.24. Older installs registered
-          // sassytalk:// only, so a device that has not updated yet will not
-          // match this — that is why the page tries the https App Link first
-          // and falls back to intent:// with a Play link, rather than relying
-          // on the custom scheme alone. The app still ACCEPTS the old scheme
-          // inbound, so links minted before the change keep working.
-          return 'sassy-talks://v' + u.pathname.replace(/^[/]v/, '') + u.hash;
+          return new URL(fullUrl).pathname.replace(/^[/]v[/]/, '');
         } catch (e) {
-          return href;
+          return '';
         }
       }
 
-      if (hasKey) {
-        // Multi-strategy open: App Links (https) → custom scheme → intent://
-        // with Play fallback. Custom scheme alone is often a no-op in Chrome.
-        var appUrl = appLinkUrl(fullUrl);
-        open.setAttribute('href', appUrl);
-        open.textContent = 'Open in SassyTalk';
-        pasteHint.style.display = 'block';
+      function appLinkUrl() {
+        // Scheme host is "v", so append only "/<id>" — strip the leading "/v"
+        // or we'd emit the doubled "sassy-talks://v/v/<id>" the app rejects.
+        // The #fragment (the AES key) MUST survive: the custom-scheme
+        // intent-filter delivers the whole URL to MainActivity.
+        return 'sassy-talks://v/' + inviteId() + hash;
+      }
 
-        function intentUrl(httpsHref, schemeHref) {
-          try {
-            var u = new URL(httpsHref);
-            // intent:// host/path#Intent;scheme=sassytalk;package=…;end
-            // Fragment keys are unreliable in intent:// — prefer custom scheme
-            // after App Link attempt. Still provide package targeting + Play.
-            var path = u.pathname.replace(/^[/]/, '');
-            return 'intent://' + path + '#Intent;scheme=sassytalk;package=com.sassyconsulting.sassytalkie;S.browser_fallback_url=' +
-              encodeURIComponent('${PLAY_URL}') + ';end';
-          } catch (e) {
-            return schemeHref;
-          }
-        }
+      function intentUrl() {
+        // Package-targeted fallback with a Play Store browser fallback for
+        // "app not installed". The intent grammar claims the #fragment, so
+        // the key rides as the invite_key extra, which MainActivity
+        // re-attaches. (The previous intent used the legacy sassytalk scheme
+        // and dropped the key entirely, landing recipients on a manual-entry step.)
+        return 'intent://v/' + inviteId() +
+          '#Intent;scheme=sassy-talks;package=com.sassyconsulting.sassytalkie' +
+          ';S.invite_key=' + encodeURIComponent(hash.slice(1)) +
+          ';S.browser_fallback_url=' + encodeURIComponent('${PLAY_URL}') + ';end';
+      }
 
-        open.addEventListener('click', function (ev) {
-          ev.preventDefault();
-          var httpsUrl = fullUrl;
-          var scheme = appUrl;
-          var intent = intentUrl(httpsUrl, scheme);
-          var stillHere = true;
-          var flash = function () {
-            if (!stillHere) return;
-            pasteHint.style.display = 'block';
-            pasteHint.style.outline = '2px solid #f97316';
-            pasteHint.textContent =
-              'Could not open the app automatically. Tap Copy invite link, then in SassyTalk go to Authenticate → Enter Code and paste.';
-          };
-          // 1) Verified App Link (may strip #key on some OEMs — scheme follows).
-          try { window.location.href = httpsUrl; } catch (e1) {}
+      function setStatus(text) {
+        if (status) status.textContent = text;
+      }
+
+      function showWarn(text) {
+        inviteLive = false;
+        warn.textContent = text;
+        warn.style.display = 'block';
+        open.setAttribute('aria-disabled', 'true');
+        setStatus('Ask the sender for a new invite, then tap it to join the room.');
+      }
+
+      function attemptOpen() {
+        if (!hasKey || !inviteLive) return;
+        stillHere = true;
+        setStatus('Opening SassyTalk…');
+        // 1) Custom scheme: preserves the #key, opens the app directly into
+        //    the room. No https self-navigation first — reloading this page
+        //    cannot trigger an App Link and only delays the join.
+        try { window.location.href = appLinkUrl(); } catch (e1) {}
+        if (!isAndroid) return;
+        setTimeout(function () {
+          if (!stillHere) return;
+          // 2) Package-targeted intent; Chrome sends a device without the
+          //    app to the Play Store via browser_fallback_url.
+          try { window.location.href = intentUrl(); } catch (e2) {}
           setTimeout(function () {
             if (!stillHere) return;
-            // 2) Custom scheme preserves #key.
-            try { window.location.href = scheme; } catch (e2) {}
-            setTimeout(function () {
-              if (!stillHere) return;
-              // 3) Package-targeted intent with Play Store fallback.
-              try { window.location.href = intent; } catch (e3) {}
-              setTimeout(flash, 1200);
-            }, 450);
-          }, 350);
-          document.addEventListener('visibilitychange', function onVis() {
-            if (document.hidden) {
-              stillHere = false;
-              document.removeEventListener('visibilitychange', onVis);
-            }
-          });
-        });
+            setStatus(
+              'If SassyTalk did not open, install it below, then tap your ' +
+              'invite link again — it opens straight into the room.'
+            );
+          }, 1600);
+        }, 700);
+      }
 
-        copyBtn.addEventListener('click', function () {
-          var done = function () {
-            copyBtn.textContent = 'Copied!';
-            setTimeout(function () { copyBtn.textContent = 'Copy invite link'; }, 2000);
-          };
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(fullUrl).then(done).catch(function () {
-              window.prompt('Copy this invite link:', fullUrl);
-            });
-          } else {
-            window.prompt('Copy this invite link:', fullUrl);
-            done();
-          }
-        });
+      if (!hasKey) {
+        showWarn(
+          'This invite link is incomplete — it is missing the part after #. ' +
+          'Ask the sender to send the invite again.'
+        );
+        return;
+      }
+
+      open.setAttribute('href', appLinkUrl());
+      open.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        attemptOpen();
+      });
+
+      function begin() {
+        // Android: clicking the invite should land in the room, so open the
+        // app without waiting for a second tap. Other platforms keep the
+        // explicit Open button (scheme auto-launch is unreliable/blocked).
+        if (isAndroid) {
+          attemptOpen();
+        } else {
+          setStatus('Tap Open in SassyTalk to join the room.');
+        }
+      }
+
+      // Expiry check that cannot burn a one-time invite: HEAD reveals only
+      // whether the blob exists. The key is never sent — the fetch URL is
+      // built from the id alone. Any check failure falls through to opening
+      // the app, which reports expiry itself.
+      if (window.fetch) {
+        window.fetch('/share/' + inviteId(), { method: 'HEAD' })
+          .then(function (res) {
+            if (res.status === 404) {
+              showWarn('This invite has expired or was already used.');
+            } else {
+              begin();
+            }
+          })
+          .catch(begin);
       } else {
-        open.setAttribute('aria-disabled', 'true');
-        copyBtn.setAttribute('aria-disabled', 'true');
-        copyBtn.style.opacity = '0.4';
-        copyBtn.style.pointerEvents = 'none';
-        document.getElementById('warn').style.display = 'block';
+        begin();
       }
     })();
   </script>
+</body>
+</html>`;
+
+// Served (as 404) for /v/<id> where <id> cannot be a real share id.
+const INVALID_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SassyTalk Invite</title>
+<meta name="robots" content="noindex">
+<style>
+  body { font-family: sans-serif; background: #0a0a0a; color: #fff; display: flex;
+    align-items: center; justify-content: center; min-height: 100vh; margin: 0;
+    padding: 1.5rem; box-sizing: border-box; }
+  .card { max-width: 420px; background: #111; border: 1px solid #222;
+    border-radius: 20px; padding: 2rem 1.75rem; text-align: center; }
+  p { color: #a0a0a0; line-height: 1.5; }
+  a.btn { display: block; padding: 0.85rem 1rem; border-radius: 12px;
+    background: linear-gradient(90deg, #06b6d4, #22c55e); color: #000;
+    font-weight: 600; text-decoration: none; margin-top: 1.25rem; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>This invite link isn't valid</h1>
+    <p>It may have been cut off or altered on the way here. Ask the sender for
+    a new invite, then tap it to join the room — there is no code to enter.</p>
+    <a class="btn" href="${PLAY_URL}">Get SassyTalk for Android</a>
+  </main>
 </body>
 </html>`;

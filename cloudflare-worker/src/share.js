@@ -15,6 +15,10 @@
  *   POST   /share?room=<id>  body = ciphertext bytes   → { id, expires_at }
  *                            requires Authorization: Bearer <room capability>
  *   GET    /share/<id>       → ciphertext bytes (application/octet-stream)
+ *   HEAD   /share/<id>       → 200/404 existence only; never burns the blob.
+ *                              The /v/ landing page uses it to say "expired"
+ *                              before opening the app, without consuming a
+ *                              one-time invite.
  *   DELETE /share/<id>?room=<id> → revoke early (requires room capability)
  *
  * Auth model: CREATE and DELETE require a capability token for the room the
@@ -40,7 +44,7 @@ const MIN_TTL_SEC = 60;                      // 1 minute floor
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
@@ -63,6 +67,7 @@ export async function handleShareRoute(request, env, url) {
     const id = path.slice("/share/".length);
     if (!ID_RE.test(id)) return json({ error: "Invalid share id" }, 400);
     if (request.method === "GET") return readShare(env, id);
+    if (request.method === "HEAD") return headShare(env, id);
     if (request.method === "DELETE") return deleteShare(request, env, url, id);
   }
   return json({ error: "Method not allowed" }, 405);
@@ -115,6 +120,18 @@ async function readShare(env, id) {
       "Cache-Control": "no-store",
       ...CORS_HEADERS,
     },
+  });
+}
+
+async function headShare(env, id) {
+  // Existence only. Deliberately no burn handling and no body: checking
+  // whether an invite is still live must not consume it. The id is already
+  // known to whoever holds the link, and the blob stays useless without the
+  // #fragment key, so this reveals nothing GET would not.
+  const value = await env.SHARES.get(shareKey(id), { type: "arrayBuffer" });
+  return new Response(null, {
+    status: value ? 200 : 404,
+    headers: { "Cache-Control": "no-store", ...CORS_HEADERS },
   });
 }
 

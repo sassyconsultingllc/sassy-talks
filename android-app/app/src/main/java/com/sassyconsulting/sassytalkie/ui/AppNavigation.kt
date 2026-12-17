@@ -8,10 +8,12 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
@@ -25,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import com.sassyconsulting.sassytalkie.InviteLink
 import com.sassyconsulting.sassytalkie.MainActivity
 import com.sassyconsulting.sassytalkie.SassyTalkNative
 import com.sassyconsulting.sassytalkie.SessionShareLink
@@ -80,6 +83,10 @@ fun AppNavigation(
     // Seeded from the encrypted cache for instant startup routing; a silent
     // refresh below reconciles with Play / the license server when online.
     var entitled by remember { mutableStateOf(false) }
+    // Invite failure the recipient must see and dismiss — a toast alone left
+    // expired/invalid invites looking like the tap did nothing.
+    var inviteError by remember { mutableStateOf<String?>(null) }
+    var inviteErrorReturn by remember { mutableStateOf(Screen.Auth) }
     var profileSetState by remember { mutableStateOf(false) }
 
     // One AutoConnectManager per process, shared with WalkieService so the
@@ -112,8 +119,20 @@ fun AppNavigation(
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(6.dp))
+                if (pendingShareUri != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Your invite is ready. Grant microphone access and " +
+                            "you'll go straight into the room — no code to enter.",
+                        fontSize = 14.sp,
+                        color = Teal,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 32.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Bluetooth and notifications are optional —\nyou can enable them later in system settings.",
+                    text = "Bluetooth and notifications are optional —\nyou can enable them later in system settings.
                     fontSize = 12.sp,
                     color = TextMuted,
                     textAlign = TextAlign.Center
@@ -169,6 +188,7 @@ fun AppNavigation(
     LaunchedEffect(nativeReady, pendingShareUri) {
         val uri = pendingShareUri
         if (nativeReady && uri != null) {
+            val returnScreen = currentScreen
             // Show the auth screen only WHILE the invite is being decrypted and
             // imported — it is the loading state, not the destination. On
             // success we go straight to the radio (below): tapping an invite is
@@ -181,6 +201,28 @@ fun AppNavigation(
             }
             when (result) {
                 is SessionShareLink.Result.Ok -> {
+                    // Tapping an invite for the room already joined (a re-tap of
+                    // the same link, or the host re-sending it) must not tear
+                    // the live session down and rebuild it.
+                    val alreadyInRoom = withContext(Dispatchers.IO) {
+                        val incoming = try {
+                            org.json.JSONObject(result.json).optString("session_id")
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        incoming.isNotBlank() &&
+                            incoming == SassyTalkNative.getSessionId()
+                    }
+                    if (alreadyInRoom) {
+                        Toast.makeText(
+                            context,
+                            "You're already in this room",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        if (entitled) currentScreen = Screen.Main
+                        onShareConsumed()
+                        return@LaunchedEffect
+                    }
                     val imported = withContext(Dispatchers.IO) {
                         SassyTalkNative.importSessionFromQR(result.json)
                     }
@@ -221,24 +263,20 @@ fun AppNavigation(
                             currentScreen = Screen.Gate
                         }
                     } else {
-                        Toast.makeText(
-                            context,
-                            "Invite was decrypted but session import failed",
-                            Toast.LENGTH_LONG,
-                        ).show()
+                        inviteErrorReturn = returnScreen
+                        inviteError = InviteLink.userMessage(
+                            InviteLink.Failure.ImportFailed,
+                        )
                     }
                 }
                 is SessionShareLink.Result.Err -> {
-                    val hint = if (result.message.contains("fragment", ignoreCase = true)) {
-                        "Copy the full invite link and paste it in Authenticate → Enter Code"
-                    } else {
-                        result.message
-                    }
-                    Toast.makeText(context, hint, Toast.LENGTH_LONG).show()
-                    // App opened but key was stripped — land on Auth so user can paste.
-                    if (result.message.contains("fragment", ignoreCase = true)) {
-                        currentScreen = Screen.Auth
-                    }
+                    // Expired, already-used, stripped-key, and malformed invites
+                    // all land here. Show what happened and the one next step
+                    // (tap a fresh invite); never a copy/paste workaround, and
+                    // never kick someone who was already on the radio back to
+                    // Auth because a stale invite was tapped.
+                    inviteErrorReturn = returnScreen
+                    inviteError = InviteLink.userMessage(result.failure)
                 }
             }
             onShareConsumed()
@@ -353,6 +391,31 @@ fun AppNavigation(
             Screen.Settings -> currentScreen = Screen.Main
             else -> {}
         }
+    }
+
+    inviteError?.let { message ->
+        AlertDialog(
+            onDismissRequest = {
+                inviteError = null
+                currentScreen = when {
+                    !entitled -> Screen.Gate
+                    inviteErrorReturn == Screen.Gate -> Screen.Auth
+                    else -> inviteErrorReturn
+                }
+            },
+            title = { Text("Invite couldn't be opened") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = {
+                    inviteError = null
+                    currentScreen = when {
+                        !entitled -> Screen.Gate
+                        inviteErrorReturn == Screen.Gate -> Screen.Auth
+                        else -> inviteErrorReturn
+                    }
+                }) { Text("OK") }
+            },
+        )
     }
 
     val goTab: (Tab) -> Unit = { currentScreen = it.screen }
