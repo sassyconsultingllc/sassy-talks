@@ -9,6 +9,28 @@ All notable changes to SassyTalkie. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com); versions map to Android
 `versionName` (versionCode in parentheses).
 
+## [3.2.18] (94) - Unreleased
+
+### Fixed
+- **Invite page Open button (relay, PR #48):** fixed in repo; reaches users
+  only after `wrangler deploy` of the sassytalk-relay worker. Not live until
+  that deploy is done and verified.
+- **Probe-echo race (Android, PR #49):** healthy link could be marked
+  degraded from an RTT computed against a zero timestamp.
+- **Dependency patches (PR #50):** RustSec lockfile bumps and rebuilt JNI
+  libs, previously merged with no version bump. Android did not use ringbuf;
+  that part of #50 affects iOS/desktop only.
+
+### Pending review
+- Fix PRs #51-61 are open and pending review; none are in this release
+  until merged. This entry must be updated to name whichever of them land
+  before 3.2.18 ships.
+
+### Not verified
+- Relay deployment of the invite fix, FCM wake on a physical phone (app
+  killed and warm), and Play Console highest versionCode. Confirm 94 is
+  above every versionCode already uploaded before uploading.
+
 ## [3.2.17] (93) - 2026-12-14
 
 Found by running the 3.2.16 release build on an emulator against the live
