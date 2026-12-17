@@ -126,8 +126,15 @@ class BleSignalingService(
         service.addCharacteristic(channelChar)
         service.addCharacteristic(l2capChar)
 
-        gattServer = manager.openGattServer(context, gattServerCallback)
-        gattServer?.addService(service)
+        gattServer = try {
+            manager.openGattServer(context, gattServerCallback)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "openGattServer blocked, Bluetooth permission revoked: ${e.message}")
+            null
+        }
+        try { gattServer?.addService(service) } catch (e: SecurityException) {
+            Log.w(TAG, "addService blocked, Bluetooth permission revoked: ${e.message}")
+        }
 
         Log.i(TAG, "GATT server started")
     }
@@ -144,7 +151,7 @@ class BleSignalingService(
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connectedPeers[device.address] = device
 
-                Log.i(TAG, "BLE peer connected: ${device.name ?: device.address}")
+                Log.i(TAG, "BLE peer connected: ${device.safeName()}")
                 listener?.onPeerDiscovered(device)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedPeers.remove(device.address)
@@ -171,15 +178,15 @@ class BleSignalingService(
                     // Legacy fallback — no dispatcher wired up yet
                     when (value[0]) {
                         CMD_PTT_START -> {
-                            Log.i(TAG, "\u2190 PTT_START from ${device.name ?: device.address}")
+                            Log.i(TAG, "\u2190 PTT_START from ${device.safeName()}")
                             listener?.onPttStartReceived(device.address)
                         }
                         CMD_PTT_STOP -> {
-                            Log.i(TAG, "\u2190 PTT_STOP from ${device.name ?: device.address}")
+                            Log.i(TAG, "\u2190 PTT_STOP from ${device.safeName()}")
                             listener?.onPttStopReceived(device.address)
                         }
                         CMD_READY_ACK -> {
-                            Log.i(TAG, "\u2190 READY_ACK from ${device.name ?: device.address}")
+                            Log.i(TAG, "\u2190 READY_ACK from ${device.safeName()}")
                             listener?.onReadyAckReceived(device.address)
                         }
                     }
@@ -219,7 +226,7 @@ class BleSignalingService(
         ) {
             if (descriptor.uuid == CCCD_UUID) {
                 descriptor.value = value
-                Log.d(TAG, "CCCD write from ${device.name ?: device.address}")
+                Log.d(TAG, "CCCD write from ${device.safeName()}")
             }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
@@ -252,13 +259,18 @@ class BleSignalingService(
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
 
-        advertiser?.startAdvertising(settings, data, advertiseCallback)
+        try {
+            advertiser?.startAdvertising(settings, data, advertiseCallback)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "startAdvertising blocked, Bluetooth permission revoked: ${e.message}")
+            advertising.set(false)
+        }
         Log.i(TAG, "BLE advertising requested")
     }
 
     fun stopAdvertising() {
         if (advertising.getAndSet(false)) {
-            advertiser?.stopAdvertising(advertiseCallback)
+            try { advertiser?.stopAdvertising(advertiseCallback) } catch (_: SecurityException) {}
             Log.i(TAG, "BLE advertising stopped")
         }
     }
@@ -316,14 +328,19 @@ class BleSignalingService(
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
-        scanner?.startScan(listOf(filter), settings, scanCallback)
-        scanning.set(true)
+        try {
+            scanner?.startScan(listOf(filter), settings, scanCallback)
+            scanning.set(true)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "startScan blocked, Bluetooth permission revoked: ${e.message}")
+            scanning.set(false)
+        }
         Log.i(TAG, "BLE scanning started")
     }
 
     fun stopScanning() {
         if (scanning.getAndSet(false)) {
-            scanner?.stopScan(scanCallback)
+            try { scanner?.stopScan(scanCallback) } catch (_: SecurityException) {}
             Log.i(TAG, "BLE scanning stopped")
         }
     }
@@ -332,7 +349,7 @@ class BleSignalingService(
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
             if (!connectedPeers.containsKey(device.address)) {
-                Log.i(TAG, "Discovered SassyTalkie peer: ${device.name ?: device.address}")
+                Log.i(TAG, "Discovered SassyTalkie peer: ${device.safeName()}")
                 listener?.onPeerDiscovered(device)
             }
         }
@@ -409,8 +426,15 @@ class BleSignalingService(
             Log.w(TAG, "PTT char not found for $address in writeBytes")
             return false
         }
-        char.value = bytes
-        val success = gatt.writeCharacteristic(char)
+        val success = try {
+            char.value = bytes
+            gatt.writeCharacteristic(char)
+        } catch (e: SecurityException) {
+            // BLUETOOTH_CONNECT revoked mid-session: control write is a
+            // no-op, caller counts it unaccepted; never crash the sender.
+            Log.w(TAG, "writeBytes blocked (permission revoked?) for $address: ${e.message}")
+            false
+        }
         Log.d(TAG, "\u2192 writeBytes ${bytes.size}B to $address (success=$success)")
         return success
     }
@@ -436,8 +460,13 @@ class BleSignalingService(
         val service = gatt.getService(SERVICE_UUID)
         val char = service?.getCharacteristic(PTT_CHAR_UUID)
         if (char != null) {
-            char.value = byteArrayOf(cmd)
-            val success = gatt.writeCharacteristic(char)
+            val success = try {
+                char.value = byteArrayOf(cmd)
+                gatt.writeCharacteristic(char)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "$label blocked (permission revoked?) for $address: ${e.message}")
+                false
+            }
             Log.d(TAG, "\u2192 $label to $address (success=$success)")
         }
     }
@@ -450,7 +479,7 @@ class BleSignalingService(
         // started a connect to this address, bail out instead of racing a 2nd connectGatt.
         if (!connectingPeers.add(device.address)) return
 
-        Log.i(TAG, "Connecting GATT client to ${device.name ?: device.address}")
+        Log.i(TAG, "Connecting GATT client to ${device.safeName()}")
         val callback = object : BluetoothGattCallback() {
 
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -476,7 +505,7 @@ class BleSignalingService(
                         gatt.discoverServices()
                     }
 
-                    Log.i(TAG, "GATT client connected to ${device.name ?: device.address}")
+                    Log.i(TAG, "GATT client connected to ${device.safeName()}")
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     val wasLinked = peerGattClients.remove(device.address) != null
                     connectedPeers.remove(device.address)
@@ -503,7 +532,7 @@ class BleSignalingService(
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     val svc = gatt.getService(SERVICE_UUID)
                     if (svc != null) {
-                        Log.i(TAG, "BLE signaling channel ready with ${device.name ?: device.address}")
+                        Log.i(TAG, "BLE signaling channel ready with ${device.safeName()}")
 
                         // Enable notifications on PTT characteristic
                         val pttChar = svc.getCharacteristic(PTT_CHAR_UUID)
@@ -553,7 +582,14 @@ class BleSignalingService(
                     l2capUnavailableCallback?.invoke(device) // peer runs an older build
                     return
                 }
-                if (gatt.readCharacteristic(char)) return
+                val readQueued = try {
+                    gatt.readCharacteristic(char)
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "L2CAP offer read blocked (permission revoked?) for ${device.address}: ${e.message}")
+                    l2capUnavailableCallback?.invoke(device)
+                    return
+                }
+                if (readQueued) return
                 if (attempt >= OFFER_READ_MAX_ATTEMPTS) {
                     Log.w(TAG, "L2CAP offer read never accepted for ${device.address}")
                     l2capUnavailableCallback?.invoke(device)
@@ -586,7 +622,15 @@ class BleSignalingService(
         // stack choose BR/EDR for any address it believes is dual-mode — which
         // is every phone — and a classic page to an LE advertising address
         // never completes: the connect dies with status 133 and no link forms.
-        val gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        val gatt = try {
+            device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: SecurityException) {
+            // Permission revoked between scan result and connect: release the
+            // in-flight slot so a later re-grant can retry, degrade to relay.
+            connectingPeers.remove(device.address)
+            Log.w(TAG, "connectGatt blocked (permission revoked?) for ${device.address}: ${e.message}")
+            return
+        }
         if (gatt == null) {
             connectingPeers.remove(device.address)
             Log.w(TAG, "connectGatt returned null for ${device.address}")
