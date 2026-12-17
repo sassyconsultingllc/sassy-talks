@@ -20,3 +20,4 @@ internal fun safeNameOrAddress(nameProvider: () -> String?, address: String): St
 
 internal fun BluetoothDevice.safeName(): String =
     safeNameOrAddress({ name }, address)
+// Guards applied across the merged BT stack (#51-56).
