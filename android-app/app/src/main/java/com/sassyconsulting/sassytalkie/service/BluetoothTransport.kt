@@ -178,6 +178,21 @@ class BluetoothTransport(private val context: Context) {
     /** Random per process; only used to decide which side dials. */
     val linkNonce: Long = java.security.SecureRandom().nextLong()
 
+    /**
+     * Invoked whenever [l2capPsm] changes (listener opened, died, or
+     * re-listened on a new channel) so the GATT offer can be re-published
+     * to subscribed peers instead of leaving them dialling a stale PSM.
+     */
+    @Volatile var onL2capPsmChanged: ((Int) -> Unit)? = null
+
+    private fun publishPsm(psm: Int) {
+        if (l2capPsm == psm) return
+        l2capPsm = psm
+        try { onL2capPsmChanged?.invoke(psm) } catch (e: Exception) {
+            Log.w(TAG, "onL2capPsmChanged callback failed: ${e.message}")
+        }
+    }
+
     private class PeerOffer(val psm: Int, val weDial: Boolean, val atMs: Long)
 
     /** address -> the L2CAP offer read from that peer over GATT. */
@@ -192,7 +207,16 @@ class BluetoothTransport(private val context: Context) {
     fun onL2capOffer(device: BluetoothDevice, psm: Int, peerNonce: Long) {
         if (!l2capSupported) return
         val weDial = com.sassyconsulting.sassytalkie.L2capOffer.localDials(linkNonce, peerNonce)
-        l2capOffers[device.address] = PeerOffer(psm, weDial, android.os.SystemClock.elapsedRealtime())
+        // Keep the original timestamp when the same offer is re-read
+        // periodically: planDial's passive-wait clock must not restart on
+        // every re-read, or the passive side would never dial itself.
+        val existing = l2capOffers[device.address]
+        val atMs = if (existing != null && existing.psm == psm) {
+            existing.atMs
+        } else {
+            android.os.SystemClock.elapsedRealtime()
+        }
+        l2capOffers[device.address] = PeerOffer(psm, weDial, atMs)
         l2capUnsupported.remove(device.address)
         Log.i(TAG, "L2CAP offer from ${device.address}: psm=$psm weDial=$weDial")
         connectDevice(device)
@@ -349,6 +373,19 @@ class BluetoothTransport(private val context: Context) {
     private fun startL2capAcceptThread() {
         if (!l2capSupported) return
         if (l2capAcceptActive.getAndSet(true)) return
+        // Open the listener synchronously, before the caller starts GATT
+        // advertising: a fast peer must never read psm=0 ("not listening")
+        // from a phone that is about to listen. If this fails, the accept
+        // thread below retries on its existing cadence and publishes the
+        // PSM when it succeeds.
+        if (l2capServer == null) {
+            l2capServer = try {
+                openL2capServer()
+            } catch (e: Exception) {
+                Log.e(TAG, "L2CAP listen failed at startup: ${e.message}")
+                null
+            }
+        }
         Thread {
             Thread.currentThread().name = "bt-l2cap-accept"
             try {
@@ -361,7 +398,7 @@ class BluetoothTransport(private val context: Context) {
                             null
                         }
                         if (l2capServer == null) {
-                            l2capPsm = 0
+                            publishPsm(0)
                             Thread.sleep(5_000)
                             continue
                         }
@@ -378,11 +415,11 @@ class BluetoothTransport(private val context: Context) {
                         if (elapsedMs < 5_000) {
                             // Returned far sooner than the timeout: the server
                             // socket is dead. Re-listen (the PSM will change;
-                            // peers re-read it on their next GATT connect).
+                            // subscribed peers are notified via publishPsm).
                             Log.w(TAG, "L2CAP accept error (${elapsedMs}ms): ${e.message} — re-listening")
                             try { l2capServer?.close() } catch (_: IOException) {}
                             l2capServer = null
-                            l2capPsm = 0
+                            publishPsm(0)
                             Thread.sleep(1_000)
                         }
                     }
@@ -398,7 +435,7 @@ class BluetoothTransport(private val context: Context) {
     @android.annotation.TargetApi(android.os.Build.VERSION_CODES.Q)
     private fun openL2capServer(): BluetoothServerSocket? {
         val server = btAdapter?.listenUsingInsecureL2capChannel() ?: return null
-        l2capPsm = server.psm
+        publishPsm(server.psm)
         Log.i(TAG, "L2CAP listening on psm=${server.psm}")
         return server
     }

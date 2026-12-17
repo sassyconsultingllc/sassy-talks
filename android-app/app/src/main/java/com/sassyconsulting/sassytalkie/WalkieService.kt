@@ -648,17 +648,22 @@ class WalkieService : Service() {
         }
 
         return try {
-            // Start BLE
-            ble.startServer()
-            ble.startAdvertising()
-            ble.startScanning()
-
-            // Start RFCOMM listener
+            // Listener first, offer wiring second, discoverability last.
+            // The old order advertised before the L2CAP listener existed, so
+            // a fast peer read psm=0 and permanently downgraded to RFCOMM
+            // dialling a BLE random address. startAcceptThread opens the
+            // L2CAP listener synchronously, so the published offer is real
+            // before anyone can read it; advertising additionally waits for
+            // the GATT service to be added (see BleSignalingService).
             bt.startAcceptThread()
 
             bleSignaling = ble
             btTransport = bt
             coord.attachBluetooth(ble, bt)
+
+            ble.startServer()
+            ble.startAdvertising()
+            ble.startScanning()
 
             // Wire BT transport reference so SassyTalkNative.pttStart() can start TX pump
             SassyTalkNative.bluetoothTransport = bt

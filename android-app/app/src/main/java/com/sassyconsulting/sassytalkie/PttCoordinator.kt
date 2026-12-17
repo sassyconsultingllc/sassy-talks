@@ -569,6 +569,7 @@ class PttCoordinator(
             it.audioFrameV2Callback = null
             it.audioFrameCallback = null
             it.txFrameCallback = null
+            it.onL2capPsmChanged = null
         }
         bleSignaling = ble
         btTransport = bt
@@ -579,6 +580,9 @@ class PttCoordinator(
         ble?.localL2capOffer = { bt?.let { L2capOffer(it.l2capPsm, it.linkNonce) } }
         ble?.l2capOfferCallback = { device, psm, nonce -> bt?.onL2capOffer(device, psm, nonce) }
         ble?.l2capUnavailableCallback = { device -> bt?.onL2capUnavailable(device) }
+        // PSM changed on re-listen: push the new offer to subscribed peers
+        // instead of leaving them dialling the dead channel.
+        bt?.onL2capPsmChanged = { ble?.notifyL2capOfferChanged() }
         bt?.audioFrameV2Callback = { peerId, decoded -> onAudioFrameV2(peerId, decoded) }
         bt?.audioFrameCallback = { peerId, epoch, seq -> onAudioFrameReceived(peerId, epoch, seq) }
         bt?.setTxEpoch(selfEpoch)
