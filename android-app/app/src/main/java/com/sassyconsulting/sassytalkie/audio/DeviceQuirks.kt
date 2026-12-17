@@ -30,6 +30,30 @@ object DeviceQuirks {
         MediaRecorder.AudioSource.DEFAULT,
     )
 
+    /**
+     * Capture-source chain for a burst. With a Bluetooth headset mic pinned
+     * as the communication device, VOICE_COMMUNICATION is the source that
+     * follows it; without one, keep the quirk chain (VOICE_RECOGNITION
+     * first) unchanged. Used by the Kotlin pipeline; live native capture
+     * follows the communication device set by HeadsetMicRouter.
+     */
+    fun sourceChainFor(profile: Profile, bluetoothHeadsetMic: Boolean): List<Int> {
+        if (!bluetoothHeadsetMic) {
+            return buildList {
+                profile.preferredAudioSource?.let { add(it) }
+                addAll(profile.sourceFallbackChain.filter { it != profile.preferredAudioSource })
+            }
+        }
+        return buildList {
+            add(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            profile.preferredAudioSource?.let { add(it) }
+            addAll(profile.sourceFallbackChain.filter {
+                it != profile.preferredAudioSource &&
+                    it != MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            })
+        }
+    }
+
     fun current(): Profile {
         val mfr = Build.MANUFACTURER.lowercase()
         val device = Build.DEVICE.lowercase()
