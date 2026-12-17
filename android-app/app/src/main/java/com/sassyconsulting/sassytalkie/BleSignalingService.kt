@@ -45,6 +45,16 @@ class BleSignalingService(
         private const val OFFER_READ_RETRY_MS = 400L
         private const val OFFER_READ_MAX_ATTEMPTS = 10
 
+        /** Queued GATT ops per peer before sends start failing honestly. A
+         *  fragmented 130-byte frame at the 23-byte default MTU is 10 ops,
+         *  so this holds several whole frames plus heartbeat/ACK traffic. */
+        private const val GATT_OP_QUEUE_CAPACITY = 64
+        /** If a started op never calls back (seen on some OEM stacks), drop
+         *  it after this long instead of wedging the queue for the link. */
+        private const val GATT_OP_TIMEOUT_MS = 5_000L
+        private const val GATT_OP_RETRY_MS = 100L
+        private const val GATT_OP_MAX_START_ATTEMPTS = 50
+
         const val CMD_PTT_START: Byte = 0x01
         const val CMD_PTT_STOP: Byte = 0x02
         const val CMD_READY_ACK: Byte = 0x03
@@ -91,6 +101,177 @@ class BleSignalingService(
      *  SCAN_MODE_LOW_LATENCY, so without this several connectGatt calls would race
      *  before peerGattClients is populated by the first STATE_CONNECTED callback. */
     private val connectingPeers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    // —— Per-connection GATT operation queue ——
+    // Android allows ONE outstanding GATT operation per connection. The old
+    // code set the shared characteristic value and called writeCharacteristic
+    // directly, so heartbeat / RECV_ACK / PTT frames collided, overwrote
+    // each other, or were refused while broadcastControl counted them as
+    // accepted. Every write/read/descriptor op now goes through the peer's
+    // queue and completes from its callback before the next op starts.
+
+    private sealed class GattOp(val label: String)
+    private class WriteOp(val bytes: ByteArray, label: String) : GattOp(label)
+    private class ReadOp(val charUuid: UUID, label: String) : GattOp(label)
+    private class DescriptorWriteOp(val charUuid: UUID, val value: ByteArray, label: String) : GattOp(label)
+
+    private class PeerLink(val gatt: BluetoothGatt) {
+        val queue = BoundedOpQueue<GattOp>(GATT_OP_QUEUE_CAPACITY)
+        /** Op handed to the stack (or waiting to be retried into it). */
+        var inFlight: GattOp? = null
+        /** True once the stack accepted [inFlight]; only then can its
+         *  callback complete it. */
+        var inFlightStarted: Boolean = false
+        var inFlightAttempts: Int = 0
+        /** Granted MTU for this connection; 23 until onMtuChanged. Frames
+         *  are fragmented to fit it (see GattControlFragmenter). */
+        @Volatile var mtu: Int = GattControlFragmenter.DEFAULT_MTU
+        var nextFragmentSeq: Int = 0
+    }
+
+    private val peerLinks = ConcurrentHashMap<String, PeerLink>()
+    /** Fragment reassembly per sending peer (client notifications and
+     *  server write requests alike). */
+    private val rxReassemblers = ConcurrentHashMap<String, GattControlReassembler>()
+
+    /** Feed one received PTT-characteristic write through reassembly.
+     *  Returns the complete frame, or null for an incomplete fragment. */
+    private fun reassemble(address: String, bytes: ByteArray): ByteArray? {
+        val reassembler = rxReassemblers.getOrPut(address) { GattControlReassembler() }
+        return synchronized(reassembler) {
+            reassembler.accept(bytes, android.os.SystemClock.elapsedRealtime())
+        }
+    }
+
+    /** Dispatch a complete control frame exactly as before fragmentation. */
+    private fun dispatchControlFrame(address: String, value: ByteArray) {
+        // Route through the general control-frame dispatcher, which
+        // authenticates. There is deliberately no legacy fallback:
+        // unauthenticated single-byte PTT_START/STOP/READY_ACK must not
+        // reach the Listener directly and hold/release the floor for
+        // anyone in BLE range. No dispatcher = drop.
+        val cb = controlFrameCallback
+        if (cb != null) {
+            cb(address, value)
+        } else {
+            Log.w(TAG, "Dropping control frame from $address: no dispatcher wired")
+        }
+    }
+
+    /**
+     * Queue [ops] for [address] atomically. True only when every op was
+     * queued; a full queue or a missing link returns false so callers never
+     * count a refused frame as accepted.
+     */
+    private fun enqueueOps(address: String, ops: List<GattOp>): Boolean {
+        val link = peerLinks[address] ?: return false
+        val queued = synchronized(link) { link.queue.offerAll(ops) }
+        if (!queued) {
+            Log.w(TAG, "GATT op queue full for $address — dropping ${ops.firstOrNull()?.label}")
+            return false
+        }
+        pumpOps(address, link)
+        return true
+    }
+
+    /** Start the head op if nothing is in flight. Safe from any thread. */
+    private fun pumpOps(address: String, link: PeerLink) {
+        val op: GattOp
+        synchronized(link) {
+            if (link.inFlight != null) return
+            op = link.queue.poll() ?: return
+            link.inFlight = op
+            link.inFlightStarted = false
+            link.inFlightAttempts = 0
+        }
+        startOp(address, link, op)
+    }
+
+    private fun startOp(address: String, link: PeerLink, op: GattOp) {
+        // The link may have been replaced or torn down while this op waited.
+        if (peerLinks[address] !== link) return
+        val service = link.gatt.getService(SERVICE_UUID)
+        val started = when (op) {
+            is WriteOp -> {
+                val char = service?.getCharacteristic(PTT_CHAR_UUID)
+                if (char == null) false else {
+                    // Setting the shared value is safe only here: the queue
+                    // guarantees no other op touches it until the callback.
+                    @Suppress("DEPRECATION")
+                    char.value = op.bytes
+                    @Suppress("DEPRECATION")
+                    link.gatt.writeCharacteristic(char)
+                }
+            }
+            is ReadOp -> {
+                val char = service?.getCharacteristic(op.charUuid)
+                if (char == null) false else link.gatt.readCharacteristic(char)
+            }
+            is DescriptorWriteOp -> {
+                val desc = service?.getCharacteristic(op.charUuid)?.getDescriptor(CCCD_UUID)
+                if (desc == null) false else {
+                    @Suppress("DEPRECATION")
+                    desc.value = op.value
+                    @Suppress("DEPRECATION")
+                    link.gatt.writeDescriptor(desc)
+                }
+            }
+        }
+        if (started) {
+            synchronized(link) { if (link.inFlight === op) link.inFlightStarted = true }
+            // Watchdog: a callback that never arrives must not wedge the
+            // queue (and every later heartbeat) for the life of the link.
+            handler.postDelayed({
+                val timedOut = synchronized(link) {
+                    if (link.inFlight === op && link.inFlightStarted) {
+                        link.inFlight = null
+                        link.inFlightStarted = false
+                        true
+                    } else false
+                }
+                if (timedOut) {
+                    Log.w(TAG, "GATT op ${op.label} for $address timed out — dropping it")
+                    pumpOps(address, link)
+                }
+            }, GATT_OP_TIMEOUT_MS)
+        } else {
+            // Refused (stack busy with an op outside this queue, e.g. service
+            // discovery) or characteristic gone. Retry briefly, then drop:
+            // the op stays inFlight so ordering is preserved meanwhile.
+            val attempts = synchronized(link) { ++link.inFlightAttempts }
+            handler.postDelayed({
+                val stillHead = synchronized(link) { link.inFlight === op && !link.inFlightStarted }
+                if (stillHead) {
+                    if (link.gatt.getService(SERVICE_UUID) == null || attempts >= GATT_OP_MAX_START_ATTEMPTS) {
+                        synchronized(link) { link.inFlight = null }
+                        Log.w(TAG, "GATT op ${op.label} for $address dropped after $attempts start attempts")
+                        pumpOps(address, link)
+                    } else {
+                        startOp(address, link, op)
+                    }
+                }
+            }, GATT_OP_RETRY_MS)
+        }
+    }
+
+    /** Complete the in-flight op from its GATT callback and start the next. */
+    private fun completeOp(address: String, kind: Class<out GattOp>, status: Int) {
+        val link = peerLinks[address] ?: return
+        val completed = synchronized(link) {
+            val op = link.inFlight
+            if (op != null && link.inFlightStarted && kind.isInstance(op)) {
+                link.inFlight = null
+                link.inFlightStarted = false
+                op
+            } else null
+        }
+        if (completed != null) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "GATT op ${completed.label} for $address failed status=$status")
+            }
+            pumpOps(address, link)
+        }
+    }
 
     // —— GATT Server (receives commands from peers) ——
 
@@ -161,16 +342,13 @@ class BleSignalingService(
             offset: Int, value: ByteArray?
         ) {
             if (characteristic.uuid == PTT_CHAR_UUID && value != null && value.isNotEmpty()) {
-                // Route through the general control-frame dispatcher, which
-                // authenticates. There is deliberately no legacy fallback:
-                // unauthenticated single-byte PTT_START/STOP/READY_ACK used
-                // to reach the Listener directly here and hold/release the
-                // floor for anyone in BLE range. No dispatcher = drop.
-                val cb = controlFrameCallback
-                if (cb != null) {
-                    cb(device.address, value)
-                } else {
-                    Log.w(TAG, "Dropping control frame from ${device.address}: no dispatcher wired")
+                // Reassemble first: a fragment is not a frame and must never
+                // reach the dispatcher (auth would reject it and the real
+                // frame would be lost). Incomplete fragments are acked below
+                // like any other write; the sender's queue sends the rest.
+                val frame = reassemble(device.address, value)
+                if (frame != null && frame.isNotEmpty()) {
+                    dispatchControlFrame(device.address, frame)
                 }
             }
 
@@ -391,16 +569,28 @@ class BleSignalingService(
     }
 
     private fun writeBytes(gatt: BluetoothGatt, bytes: ByteArray, address: String): Boolean {
-        val service = gatt.getService(SERVICE_UUID)
-        val char = service?.getCharacteristic(PTT_CHAR_UUID)
-        if (char == null) {
+        val link = peerLinks[address]
+        if (link == null || link.gatt !== gatt) {
+            Log.w(TAG, "No GATT link for $address in writeBytes")
+            return false
+        }
+        if (gatt.getService(SERVICE_UUID)?.getCharacteristic(PTT_CHAR_UUID) == null) {
             Log.w(TAG, "PTT char not found for $address in writeBytes")
             return false
         }
-        char.value = bytes
-        val success = gatt.writeCharacteristic(char)
-        Log.d(TAG, "\u2192 writeBytes ${bytes.size}B to $address (success=$success)")
-        return success
+        // Fragment to the MTU this peer actually granted. A frame that fits
+        // goes out unfragmented, byte-identical to older builds; a frame
+        // that cannot be carried at all fails here instead of truncating.
+        val fragments = synchronized(link) {
+            GattControlFragmenter.fragment(bytes, link.mtu, link.nextFragmentSeq++)
+        }
+        if (fragments == null) {
+            Log.w(TAG, "Control frame ${bytes.size}B cannot fit MTU ${link.mtu} for $address — not sent")
+            return false
+        }
+        val queued = enqueueOps(address, fragments.map { WriteOp(it, "control ${it.size}B") })
+        Log.d(TAG, "\u2192 writeBytes ${bytes.size}B to $address as ${fragments.size} op(s) mtu=${link.mtu} queued=$queued")
+        return queued
     }
 
     private fun broadcastCommand(cmd: Byte, label: String) {
@@ -421,13 +611,10 @@ class BleSignalingService(
     }
 
     private fun writeCommand(gatt: BluetoothGatt, cmd: Byte, address: String, label: String) {
-        val service = gatt.getService(SERVICE_UUID)
-        val char = service?.getCharacteristic(PTT_CHAR_UUID)
-        if (char != null) {
-            char.value = byteArrayOf(cmd)
-            val success = gatt.writeCharacteristic(char)
-            Log.d(TAG, "\u2192 $label to $address (success=$success)")
-        }
+        // Legacy 1-byte commands ride the same queue: they used to overwrite
+        // the shared characteristic value of a sealed frame mid-flight.
+        val queued = enqueueOps(address, listOf(WriteOp(byteArrayOf(cmd), label)))
+        Log.d(TAG, "\u2192 $label to $address queued=$queued")
     }
 
     // —— Connect to a discovered peer's GATT server ——
@@ -444,6 +631,7 @@ class BleSignalingService(
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     peerGattClients[device.address] = gatt
+                    peerLinks[device.address] = PeerLink(gatt)
                     connectedPeers[device.address] = device
                     connectingPeers.remove(device.address)
                     // Sealed control frames are ~130 bytes; the default 23-byte
@@ -467,6 +655,8 @@ class BleSignalingService(
                     Log.i(TAG, "GATT client connected to ${device.name ?: device.address}")
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     val wasLinked = peerGattClients.remove(device.address) != null
+                    peerLinks.remove(device.address)
+                    rxReassemblers.remove(device.address)
                     connectedPeers.remove(device.address)
                     connectingPeers.remove(device.address)
                     gatt.close()
@@ -483,8 +673,20 @@ class BleSignalingService(
             }
 
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                // Store the granted MTU: control frames are fragmented to
+                // fit it. The mtu argument is the current MTU even when the
+                // request itself failed, so store it either way.
+                peerLinks[device.address]?.mtu =
+                    mtu.coerceIn(GattControlFragmenter.DEFAULT_MTU, 517)
                 Log.i(TAG, "MTU changed to $mtu for ${gatt.device.address} (status=$status)")
                 gatt.discoverServices()
+            }
+
+            @Deprecated("Deprecated in API 33; the framework still routes here")
+            override fun onCharacteristicWrite(
+                gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
+            ) {
+                completeOp(device.address, WriteOp::class.java, status)
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -493,17 +695,23 @@ class BleSignalingService(
                     if (svc != null) {
                         Log.i(TAG, "BLE signaling channel ready with ${device.name ?: device.address}")
 
-                        // Enable notifications on PTT characteristic
+                        // Enable notifications on PTT characteristic. The CCCD
+                        // write and the offer read go through the op queue so
+                        // neither can collide with a control write.
                         val pttChar = svc.getCharacteristic(PTT_CHAR_UUID)
                         if (pttChar != null) {
                             gatt.setCharacteristicNotification(pttChar, true)
-                            // Write CCCD descriptor to actually enable remote notifications
-                            val desc = pttChar.getDescriptor(CCCD_UUID)
-                            if (desc != null) {
-                                desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                // GATT runs one operation at a time: the offer
-                                // read is issued from onDescriptorWrite.
-                                if (gatt.writeDescriptor(desc)) return
+                            if (pttChar.getDescriptor(CCCD_UUID) != null) {
+                                enqueueOps(
+                                    device.address,
+                                    listOf(
+                                        DescriptorWriteOp(
+                                            PTT_CHAR_UUID,
+                                            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE,
+                                            "PTT CCCD"
+                                        )
+                                    )
+                                )
                             }
                         }
                         readL2capOffer(gatt, 0)
@@ -512,13 +720,16 @@ class BleSignalingService(
             }
 
             override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                if (descriptor.uuid == CCCD_UUID) readL2capOffer(gatt, 0)
+                if (descriptor.uuid == CCCD_UUID) {
+                    completeOp(device.address, DescriptorWriteOp::class.java, status)
+                }
             }
 
             @Deprecated("Deprecated in API 33; the framework still routes here")
             override fun onCharacteristicRead(
                 gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
             ) {
+                completeOp(device.address, ReadOp::class.java, status)
                 if (characteristic.uuid != L2CAP_CHAR_UUID) return
                 val offer = if (status == BluetoothGatt.GATT_SUCCESS) L2capOffer.decode(characteristic.value) else null
                 if (offer != null && offer.dialable) {
@@ -541,9 +752,12 @@ class BleSignalingService(
                     l2capUnavailableCallback?.invoke(device) // peer runs an older build
                     return
                 }
-                if (gatt.readCharacteristic(char)) return
+                // Through the op queue: a control write in flight no longer
+                // refuses the read, it just runs first. Retry only covers a
+                // full queue.
+                if (enqueueOps(device.address, listOf(ReadOp(L2CAP_CHAR_UUID, "L2CAP offer read")))) return
                 if (attempt >= OFFER_READ_MAX_ATTEMPTS) {
-                    Log.w(TAG, "L2CAP offer read never accepted for ${device.address}")
+                    Log.w(TAG, "L2CAP offer read never queued for ${device.address}")
                     l2capUnavailableCallback?.invoke(device)
                     return
                 }
@@ -554,15 +768,9 @@ class BleSignalingService(
                 if (characteristic.uuid == PTT_CHAR_UUID) {
                     val value = characteristic.value
                     if (value != null && value.isNotEmpty()) {
-                        // Route through the general control-frame dispatcher,
-                        // which authenticates. No legacy fallback (see the
-                        // GATT-server write path): unauthenticated single-byte
-                        // commands must not reach the Listener.
-                        val cb = controlFrameCallback
-                        if (cb != null) {
-                            cb(device.address, value)
-                        } else {
-                            Log.w(TAG, "Dropping control frame from ${device.address}: no dispatcher wired")
+                        val frame = reassemble(device.address, value)
+                        if (frame != null && frame.isNotEmpty()) {
+                            dispatchControlFrame(device.address, frame)
                         }
                     }
                 }
@@ -611,6 +819,8 @@ class BleSignalingService(
         }
 
         peerGattClients.clear()
+        peerLinks.clear()
+        rxReassemblers.clear()
         connectedPeers.clear()
         connectingPeers.clear()
         stopServer()
