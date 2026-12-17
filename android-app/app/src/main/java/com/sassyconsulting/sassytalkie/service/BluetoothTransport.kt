@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.util.Log
 import com.sassyconsulting.sassytalkie.AudioFrameV2
+import com.sassyconsulting.sassytalkie.BtPeerLiveness
 import com.sassyconsulting.sassytalkie.BtTxQueue
 import com.sassyconsulting.sassytalkie.TxPumpGeneration
 import com.sassyconsulting.sassytalkie.SassyTalkNative
@@ -148,9 +149,15 @@ class BluetoothTransport(private val context: Context) {
         val device: BluetoothDevice,
         val socket: BluetoothSocket,
         val input: InputStream,
-        val output: OutputStream,
-        @Volatile var lastActivity: Long = System.currentTimeMillis()
+        val output: OutputStream
     ) {
+        // RX-only liveness. Deliberately NOT updated by local writes: a
+        // successful write into the local socket buffer is not evidence
+        // the peer exists (half-open links buffer keepalives happily),
+        // and stamping it here is what made dead peers immortal. Only a
+        // frame arriving from the peer — audio, probe echo, or its
+        // channel-sync keepalive — moves the deadline.
+        val liveness = BtPeerLiveness(System.currentTimeMillis())
         // Bounded outbound queue drained by this peer's own writer thread.
         // The TX pump only enqueues; it never writes to a socket directly,
         // so one slow/dead/hostile peer cannot block the pump or starve
@@ -721,7 +728,8 @@ class BluetoothTransport(private val context: Context) {
                     // is needed to prevent byte interleaving.
                     peer.output.write(entry.bytes)
                     peer.output.flush()
-                    peer.lastActivity = System.currentTimeMillis()
+                    // Local write success is not liveness evidence.
+                    peer.liveness.noteLocalWrite(System.currentTimeMillis())
                 }
             } catch (e: IOException) {
                 if (running.get() && !peer.closed) {
@@ -865,7 +873,12 @@ class BluetoothTransport(private val context: Context) {
                     val payload = ByteArray(frameLen)
                     readFully(peer.input, payload, frameLen)
 
-                    peer.lastActivity = System.currentTimeMillis()
+                    // The ONLY liveness update in the transport: a full
+                    // frame arrived from the peer. This covers audio,
+                    // probe echoes, and the channel-sync keepalive handled
+                    // just below — an idle peer's sync every 3 s is what
+                    // keeps a healthy silent link from looking dead.
+                    peer.liveness.noteRx(System.currentTimeMillis())
 
                     // Check if it's a channel sync message: reserved 5-byte
                     // control frame [0xFF][0xFF][0x53][0x01][channel]. The full
@@ -998,14 +1011,19 @@ class BluetoothTransport(private val context: Context) {
                     sendChannelSync(peer)
                 }
 
+                // Dead = nothing RECEIVED for the timeout. Our own
+                // keepalive writes above deliberately do not count: that
+                // was the self-defeating half-open bug. The peer's own
+                // channel-sync (sent by its monitor every 3 s, stamped in
+                // our RX thread) is the idle-link evidence.
                 val now = System.currentTimeMillis()
-                val deadPeers = connectedPeers.filter { (_, peer) ->
-                    now - peer.lastActivity > DEAD_PEER_TIMEOUT_MS
-                }.keys.toList()
+                val deadPeers = connectedPeers.entries.filter { (_, peer) ->
+                    peer.liveness.isDead(now, DEAD_PEER_TIMEOUT_MS)
+                }
 
-                for (addr in deadPeers) {
-                    Log.w(TAG, "Dead peer detected: $addr (no activity for ${DEAD_PEER_TIMEOUT_MS}ms)")
-                    removePeer(addr)
+                for ((addr, peer) in deadPeers) {
+                    Log.w(TAG, "Dead peer detected: $addr (nothing received for ${DEAD_PEER_TIMEOUT_MS}ms)")
+                    removePeer(addr, peer)
                 }
             }
             deadPeerMonitorRunning.set(false)
