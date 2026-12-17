@@ -12,6 +12,12 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.util.Log
 import com.sassyconsulting.sassytalkie.AudioFrameV2
+import com.sassyconsulting.sassytalkie.AuthenticatedControlPlane
+import com.sassyconsulting.sassytalkie.BtPeerAdmission
+import com.sassyconsulting.sassytalkie.ControlFrame
+import com.sassyconsulting.sassytalkie.InstallId
+import com.sassyconsulting.sassytalkie.PendingPeerAuth
+import com.sassyconsulting.sassytalkie.PresenceState
 import com.sassyconsulting.sassytalkie.SassyTalkNative
 import java.io.IOException
 import java.io.InputStream
@@ -62,6 +68,29 @@ class BluetoothTransport(private val context: Context) {
         private val CHANNEL_SYNC_MAGIC = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x53.toByte())
         private const val CHANNEL_SYNC_TYPE: Byte = 0x01
         private const val CHANNEL_SYNC_LEN = 5
+
+        // Peer-authentication frames, same reserved magic, own type bytes:
+        //   challenge: [magic:3][0x02][nonce:8 LE]            (12-byte payload)
+        //   hello:     [magic:3][0x03][sealed envelope bytes] (variable)
+        // The hello is an OP_HEARTBEAT control frame sealed with the
+        // existing AuthenticatedControlPlane room-key envelope, with the
+        // challenge nonce carried in the heartbeat epoch field so the
+        // proof is bound to this socket and cannot be replayed onto
+        // another one. No new crypto, no new opcode.
+        private const val AUTH_CHALLENGE_TYPE: Byte = 0x02
+        private const val AUTH_HELLO_TYPE: Byte = 0x03
+        private const val AUTH_CHALLENGE_LEN = 12
+
+        // A socket that proves nothing within this window is closed.
+        // Generous vs the sub-second happy path so a session key that is
+        // still loading at connect time can arrive; challenges re-send
+        // every AUTH_RETRY_MS meanwhile.
+        private const val PENDING_AUTH_TIMEOUT_MS = 10_000L
+        private const val AUTH_RETRY_MS = 2_000L
+
+        // Bound unauthenticated sockets so a nearby device cannot exhaust
+        // threads/file descriptors by opening channels it never proves.
+        private const val MAX_PENDING_PEERS = 8
 
         // Dead peer detection timeout (ms)
         private const val DEAD_PEER_TIMEOUT_MS = 10_000L
@@ -132,9 +161,29 @@ class BluetoothTransport(private val context: Context) {
         val input: InputStream,
         val output: OutputStream,
         @Volatile var lastActivity: Long = System.currentTimeMillis()
-    )
+    ) {
+        // Authentication state for this socket. Starts PENDING; only a
+        // challenge-bound sealed hello promotes it into connectedPeers.
+        val auth = PendingPeerAuth(
+            challengeNonce = java.security.SecureRandom().nextLong(),
+            deadlineMs = System.currentTimeMillis() + PENDING_AUTH_TIMEOUT_MS,
+        )
 
+        @Volatile var closed: Boolean = false
+        @Volatile var lastChallengeSentMs: Long = 0L
+    }
+
+    // Authenticated peers ONLY. Everything that counts a peer — peerCount,
+    // isConnected, state, TX pump, sendRaw, dead-peer monitor, and through
+    // connectedPeerCount PttCoordinator's canTransmit — reads this map, so
+    // an unauthenticated socket satisfies none of them.
     private val connectedPeers = ConcurrentHashMap<String, ConnectedPeer>()
+
+    // Sockets still proving room membership. They get an RX thread (to
+    // receive the hello) and challenges, nothing else: no TX audio, no
+    // channel-sync, no decode/echo of their frames, no peer count.
+    private val pendingPeers = ConcurrentHashMap<String, ConnectedPeer>()
+    private val authSweeperRunning = AtomicBoolean(false)
     // Transport lifecycle flag: gates the per-peer RX threads and the
     // dead-peer monitor. True from startAcceptThread() until shutdown().
     // Deliberately NOT tied to accept-loop health — a failed server socket
@@ -252,15 +301,22 @@ class BluetoothTransport(private val context: Context) {
         txSeqCounter.set(0)
     }
 
-    /** Check if we have an active RFCOMM connection to a specific device */
-    fun isConnectedTo(address: String): Boolean = connectedPeers.containsKey(address)
+    /**
+     * True if a socket to [address] exists, authenticated or still
+     * proving itself. This is dial suppression for the retry loops (do
+     * not open a second socket while one is authenticating), NOT a
+     * liveness/canTransmit signal — that is [connectedPeerCount], which
+     * counts authenticated peers only.
+     */
+    fun isConnectedTo(address: String): Boolean =
+        connectedPeers.containsKey(address) || pendingPeers.containsKey(address)
 
     /** Connect RFCOMM to a device (auto-connect from BLE peer discovery) */
     fun connectDevice(device: BluetoothDevice) {
         // One dial per device at a time. Every BLE scan result and the 3 s
         // retry loop land here; unguarded, a dozen threads each ran three
         // blocking connects to the same address and starved each other.
-        if (connectedPeers.containsKey(device.address)) return
+        if (isConnectedTo(device.address)) return
         val retryAt = rfcommFailures[device.address]?.second ?: 0L
         if (android.os.SystemClock.elapsedRealtime() < retryAt) return
         // Decide before spawning anything: this is called for every BLE peer
@@ -668,7 +724,7 @@ class BluetoothTransport(private val context: Context) {
         l2capOffers.clear()
         l2capUnsupported.clear()
 
-        val addrs = connectedPeers.keys.toList()
+        val addrs = (connectedPeers.keys + pendingPeers.keys).toList()
         addrs.forEach { removePeer(it) }
 
         forceDisconnected()
@@ -691,35 +747,181 @@ class BluetoothTransport(private val context: Context) {
             output = socket.outputStream
         )
 
-        // Dedup the symmetric-connect race. BLE discovery fires on BOTH peers, so
-        // each may dial RFCOMM at the same instant: our outgoing connectTo() and
-        // their connection landing on our accept thread can both reach this method
-        // for the same address. putIfAbsent picks one winner atomically; the loser
-        // closes its socket and bails. The previous `connectedPeers[addr] = peer`
-        // overwrote the entry, leaking the first socket + its RX thread and
-        // double-playing every received frame.
-        val existing = connectedPeers.putIfAbsent(addr, peer)
-        if (existing != null) {
-            Log.i(TAG, "Duplicate audio link to ${device.name ?: addr} — closing late socket")
+        // Admission: the socket starts PENDING, not as a peer. It cannot
+        // displace an authenticated peer (the old duplicate-close let a
+        // nearby unauthenticated device occupy the address slot and get
+        // the real peer closed as the duplicate), cannot stack a second
+        // pending socket on the same address, and pending sockets are
+        // capped. Symmetric-connect duplicates land here too and are
+        // closed the same way as before.
+        when (BtPeerAdmission.decide(
+            hasAuthenticatedPeer = connectedPeers.containsKey(addr),
+            hasPendingPeer = pendingPeers.containsKey(addr),
+            pendingCount = pendingPeers.size,
+            maxPending = MAX_PENDING_PEERS,
+        )) {
+            BtPeerAdmission.Decision.ADMIT_PENDING -> Unit
+            else -> {
+                Log.i(TAG, "Closing unauthenticated socket from $addr (duplicate or pending cap)")
+                try { socket.close() } catch (_: IOException) {}
+                return
+            }
+        }
+        if (pendingPeers.putIfAbsent(addr, peer) != null) {
             try { socket.close() } catch (_: IOException) {}
             return
         }
+
+        // RX first (it receives the hello), then challenge. Both sides do
+        // this on every socket, inbound or outbound, so each direction is
+        // proven independently. Promotion happens in handleAuthHello().
+        startRxThread(peer)
+        startAuthSweeper()
+        sendAuthChallenge(peer)
+        Log.i(TAG, "Socket from ${device.name ?: addr} pending authentication")
+    }
+
+    /** Send this socket's random challenge; the peer must bind it in a sealed hello. */
+    private fun sendAuthChallenge(peer: ConnectedPeer) {
+        val payload = ByteArray(AUTH_CHALLENGE_LEN)
+        System.arraycopy(CHANNEL_SYNC_MAGIC, 0, payload, 0, CHANNEL_SYNC_MAGIC.size)
+        payload[3] = AUTH_CHALLENGE_TYPE
+        ByteBuffer.wrap(payload, 4, 8).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(peer.auth.challengeNonce)
+        peer.lastChallengeSentMs = System.currentTimeMillis()
+        writeFramed(peer, payload)
+    }
+
+    /**
+     * Answer a peer's challenge with a hello sealed under the room key via
+     * the existing AuthenticatedControlPlane envelope. The challenge nonce
+     * rides in the heartbeat epoch field; the frame is consumed by the
+     * peer's transport for authentication only and never forwarded to the
+     * control-plane dispatcher, so the epoch value has no liveness meaning.
+     * If there is no room session yet seal() returns null and we stay
+     * silent — the peer re-challenges every AUTH_RETRY_MS until its
+     * pending deadline, by which time the session may exist.
+     */
+    private fun answerAuthChallenge(peer: ConnectedPeer, nonce: Long) {
+        val inner = ControlFrame.encodeHeartbeat(
+            epoch = nonce,
+            seq = 0,
+            tsMs = System.currentTimeMillis(),
+            state = PresenceState.LISTENING,
+            rttMs = 0,
+            caps = 0,
+        )
+        val sealed = AuthenticatedControlPlane.seal(inner) ?: run {
+            Log.w(TAG, "Cannot answer auth challenge: no room session yet")
+            return
+        }
+        val payload = ByteArray(4 + sealed.size)
+        System.arraycopy(CHANNEL_SYNC_MAGIC, 0, payload, 0, CHANNEL_SYNC_MAGIC.size)
+        payload[3] = AUTH_HELLO_TYPE
+        System.arraycopy(sealed, 0, payload, 4, sealed.size)
+        writeFramed(peer, payload)
+    }
+
+    /**
+     * Verify a hello and, on success, promote the socket to a counted
+     * peer. AEAD-open under the room key (existing envelope, incl. its
+     * age + replay window) proves membership; PendingPeerAuth additionally
+     * rejects our own hello reflected back and hellos bound to another
+     * socket's challenge.
+     */
+    private fun handleAuthHello(peer: ConnectedPeer, payload: ByteArray) {
+        val addr = peer.device.address
+        if (connectedPeers[addr] === peer) return // already authenticated
+        val envelope = payload.copyOfRange(4, payload.size)
+        val verified = AuthenticatedControlPlane.open(envelope) ?: run {
+            Log.w(TAG, "Rejected unauthenticated hello from $addr (bad seal/replay/wrong room)")
+            return
+        }
+        val inner = ControlFrame.decode(verified.innerFrame) ?: return
+        if (inner.opcode != ControlFrame.OP_HEARTBEAT || inner.payload.size < 8) return
+        val helloNonce = ByteBuffer.wrap(inner.payload)
+            .order(ByteOrder.LITTLE_ENDIAN).long
+        val selfId = try { InstallId.get(context) } catch (_: Throwable) { "" }
+        if (!peer.auth.acceptHello(
+                senderId = verified.senderId,
+                selfSenderId = selfId,
+                helloNonce = helloNonce,
+                nowMs = System.currentTimeMillis(),
+            )
+        ) {
+            Log.w(TAG, "Rejected hello from $addr (reflection, wrong challenge, or expired)")
+            return
+        }
+        promotePeer(peer)
+    }
+
+    /** PENDING -> counted peer: the only path into connectedPeers. */
+    private fun promotePeer(peer: ConnectedPeer) {
+        val addr = peer.device.address
+        if (!pendingPeers.remove(addr, peer)) return
+        if (connectedPeers.putIfAbsent(addr, peer) != null) {
+            // An authenticated peer took the address meanwhile; never
+            // displace it.
+            peer.closed = true
+            try { peer.socket.close() } catch (_: IOException) {}
+            return
+        }
+        // Liveness grace runs from authentication, not socket connect.
+        peer.lastActivity = System.currentTimeMillis()
         peerCount.set(connectedPeers.size)
         refreshState()
-
-        // Notify Rust that BT transport is active
         SassyTalkNative.btConnected()
-
-        // Sync channel with peer: send current channel as first message
         sendChannelSync(peer)
-
-        // Start RX thread for this peer
-        startRxThread(peer)
-
-        // Start dead peer cleanup
         startDeadPeerMonitor()
+        Log.i(TAG, "Peer authenticated: ${peer.device.name ?: addr}, total peers: ${connectedPeers.size}")
+    }
 
-        Log.i(TAG, "Peer connected: ${device.name} ($addr), total peers: ${connectedPeers.size}")
+    /**
+     * Expire pending sockets that prove nothing by their deadline, and
+     * re-challenge the rest (covers a room session that was not loaded
+     * yet at connect time). Runs only while pending sockets exist.
+     */
+    private fun startAuthSweeper() {
+        if (authSweeperRunning.getAndSet(true)) return
+        Thread {
+            Thread.currentThread().name = "bt-auth-sweeper"
+            try {
+                while (pendingPeers.isNotEmpty()) {
+                    Thread.sleep(500)
+                    val now = System.currentTimeMillis()
+                    for ((addr, peer) in pendingPeers) {
+                        if (peer.auth.expire(now)) {
+                            Log.w(TAG, "Closing unauthenticated socket from $addr (no proof within ${PENDING_AUTH_TIMEOUT_MS}ms)")
+                            removePeer(addr, peer)
+                        } else if (now - peer.lastChallengeSentMs >= AUTH_RETRY_MS) {
+                            sendAuthChallenge(peer)
+                        }
+                    }
+                }
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                authSweeperRunning.set(false)
+            }
+        }.start()
+    }
+
+    /** Write one length-prefixed frame; auth-path writes only. */
+    private fun writeFramed(peer: ConnectedPeer, payload: ByteArray) {
+        val header = ByteBuffer.allocate(FRAME_HEADER_SIZE)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(payload.size)
+            .array()
+        try {
+            synchronized(peer.output) {
+                peer.output.write(header)
+                peer.output.write(payload)
+                peer.output.flush()
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "Auth frame write failed for ${peer.device.address}: ${e.message}")
+            removePeer(peer.device.address, peer)
+        }
     }
 
     /**
@@ -786,6 +988,36 @@ class BluetoothTransport(private val context: Context) {
 
                     peer.lastActivity = System.currentTimeMillis()
 
+                    // Authentication frames first, in either state: a
+                    // challenge is answered even if we already promoted
+                    // this socket (asymmetric promotion must converge),
+                    // and a hello is what promotes a pending socket.
+                    if (frameLen >= 4 &&
+                        payload[0] == CHANNEL_SYNC_MAGIC[0] &&
+                        payload[1] == CHANNEL_SYNC_MAGIC[1] &&
+                        payload[2] == CHANNEL_SYNC_MAGIC[2] &&
+                        (payload[3] == AUTH_CHALLENGE_TYPE || payload[3] == AUTH_HELLO_TYPE)
+                    ) {
+                        if (payload[3] == AUTH_CHALLENGE_TYPE) {
+                            if (frameLen == AUTH_CHALLENGE_LEN) {
+                                val nonce = ByteBuffer.wrap(payload, 4, 8)
+                                    .order(ByteOrder.LITTLE_ENDIAN).long
+                                answerAuthChallenge(peer, nonce)
+                            }
+                        } else {
+                            handleAuthHello(peer, payload)
+                        }
+                        continue
+                    }
+
+                    // Pending sockets get nothing else acted on: no
+                    // channel-sync, no probe echo, no decode of (possibly
+                    // replayed) ciphertext into native. Their frames are
+                    // dropped until the hello promotes them.
+                    if (connectedPeers[peer.device.address] !== peer) {
+                        continue
+                    }
+
                     // Check if it's a channel sync message: reserved 5-byte
                     // control frame [0xFF][0xFF][0x53][0x01][channel]. The full
                     // magic + type byte makes this unambiguous so real audio
@@ -843,8 +1075,9 @@ class BluetoothTransport(private val context: Context) {
                 }
             }
 
-            // Peer disconnected or errored — clean up
-            removePeer(peer.device.address)
+            // Peer disconnected or errored — clean up (identity-checked:
+            // a stale RX thread must not remove a replacement link)
+            removePeer(peer.device.address, peer)
             Log.i(TAG, "RX thread stopped for ${peer.device.name}")
         }.start()
     }
@@ -866,7 +1099,27 @@ class BluetoothTransport(private val context: Context) {
     }
 
     private fun removePeer(address: String) {
-        val peer = connectedPeers.remove(address) ?: return
+        val peer = connectedPeers.remove(address)
+            ?: pendingPeers.remove(address)
+            ?: return
+        // The other map may hold a different socket for this address only
+        // if it was admitted after this one left it; remove ours there too
+        // identity-checked so we never close someone else's link.
+        pendingPeers.remove(address, peer)
+        finishRemovePeer(address, peer)
+    }
+
+    /** Remove only if [expected] is still filed under [address] in either map. */
+    private fun removePeer(address: String, expected: ConnectedPeer) {
+        val wasConnected = connectedPeers.remove(address, expected)
+        val wasPending = pendingPeers.remove(address, expected)
+        if (!wasConnected && !wasPending) return
+        finishRemovePeer(address, expected)
+    }
+
+    private fun finishRemovePeer(address: String, peer: ConnectedPeer) {
+        peer.closed = true
+        val wasCounted = peer.auth.countsAsPeer()
         peerCount.set(connectedPeers.size)
 
         try { peer.socket.close() } catch (_: IOException) {}
@@ -874,7 +1127,7 @@ class BluetoothTransport(private val context: Context) {
         Log.i(TAG, "Peer removed: ${peer.device.name} ($address), remaining: ${connectedPeers.size}")
 
         refreshState()
-        if (connectedPeers.isEmpty()) {
+        if (wasCounted && connectedPeers.isEmpty()) {
             SassyTalkNative.btDisconnected()
         }
     }
