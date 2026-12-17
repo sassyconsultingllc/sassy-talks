@@ -13,7 +13,6 @@ import android.content.Context
 import android.util.Log
 import com.sassyconsulting.sassytalkie.AudioFrameV2
 import com.sassyconsulting.sassytalkie.SassyTalkNative
-import com.sassyconsulting.sassytalkie.safeName
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -219,7 +218,7 @@ class BluetoothTransport(private val context: Context) {
 
     val isConnected: Boolean get() = connectedPeers.isNotEmpty()
     val connectedPeerCount: Int get() = peerCount.get()
-    val peerNames: List<String> get() = connectedPeers.values.map { it.device.safeName() }
+    val peerNames: List<String> get() = connectedPeers.values.map { it.device.name ?: it.device.address }
 
     /**
      * Optional callback invoked whenever a V2 audio frame is received.
@@ -373,13 +372,6 @@ class BluetoothTransport(private val context: Context) {
                         val device = socket.remoteDevice
                         Log.i(TAG, "Accepted L2CAP channel from ${device.address}")
                         onPeerConnected(device, socket)
-                    } catch (e: SecurityException) {
-                        if (!running.get()) break
-                        Log.w(TAG, "L2CAP accept blocked, Bluetooth permission revoked: ${e.message}")
-                        try { l2capServer?.close() } catch (_: IOException) {}
-                        l2capServer = null
-                        l2capPsm = 0
-                        Thread.sleep(5_000)
                     } catch (e: IOException) {
                         if (!running.get()) break
                         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
@@ -423,12 +415,12 @@ class BluetoothTransport(private val context: Context) {
     fun connectTo(device: BluetoothDevice): Boolean {
         val addr = device.address
         if (connectedPeers.containsKey(addr)) {
-            Log.w(TAG, "Already connected to ${device.safeName()}")
+            Log.w(TAG, "Already connected to ${device.name}")
             return true
         }
 
         markConnecting()
-        Log.i(TAG, "Connecting to ${device.safeName()} ($addr)...")
+        Log.i(TAG, "Connecting to ${device.name} ($addr)...")
 
         // The app encrypts every frame end to end with the QR-paired room key,
         // so the link does not need Bluetooth-level pairing. Dial the INSECURE
@@ -445,19 +437,10 @@ class BluetoothTransport(private val context: Context) {
             socket.connect()
             onPeerConnected(device, socket)
             rfcommFailures.remove(addr)
-            Log.i(TAG, "RFCOMM connected (insecure) to ${device.safeName()}")
+            Log.i(TAG, "RFCOMM connected (insecure) to ${device.name}")
             return true
-        } catch (e: SecurityException) {
-            // Permission revoked mid-session: degrade to IP-only, do not
-            // try the bonded socket (it needs the same permission) and do
-            // not let this escape the connect thread.
-            Log.w(TAG, "RFCOMM blocked, Bluetooth permission revoked: ${e.message}")
-            try { attempt?.close() } catch (_: IOException) {}
-            rfcommFailures[addr] = 1 to (android.os.SystemClock.elapsedRealtime() + 30_000L)
-            refreshState()
-            return false
         } catch (e: IOException) {
-            Log.w(TAG, "Insecure RFCOMM failed for ${device.safeName()}: ${e.message}")
+            Log.w(TAG, "Insecure RFCOMM failed for ${device.name}: ${e.message}")
             try { attempt?.close() } catch (_: IOException) {}
         }
 
@@ -469,16 +452,10 @@ class BluetoothTransport(private val context: Context) {
                 socket.connect()
                 onPeerConnected(device, socket)
                 rfcommFailures.remove(addr)
-                Log.i(TAG, "RFCOMM connected (bonded) to ${device.safeName()}")
+                Log.i(TAG, "RFCOMM connected (bonded) to ${device.name}")
                 return true
-            } catch (e: SecurityException) {
-                Log.w(TAG, "Bonded RFCOMM blocked, Bluetooth permission revoked: ${e.message}")
-                try { attempt?.close() } catch (_: IOException) {}
-                rfcommFailures[addr] = 1 to (android.os.SystemClock.elapsedRealtime() + 30_000L)
-                refreshState()
-                return false
             } catch (e: IOException) {
-                Log.w(TAG, "Bonded RFCOMM failed for ${device.safeName()}: ${e.message}")
+                Log.w(TAG, "Bonded RFCOMM failed for ${device.name}: ${e.message}")
                 try { attempt?.close() } catch (_: IOException) {}
             }
         }
@@ -518,9 +495,6 @@ class BluetoothTransport(private val context: Context) {
                             // bonded peers, never prompts. Confidentiality is
                             // the app's own AES-GCM layer, not the link's.
                             btAdapter?.listenUsingInsecureRfcommWithServiceRecord(SERVICE_NAME, SPP_UUID)
-                        } catch (e: SecurityException) {
-                            Log.w(TAG, "RFCOMM listen blocked, Bluetooth permission revoked: ${e.message}")
-                            null
                         } catch (e: IOException) {
                             Log.e(TAG, "Failed to create server socket: ${e.message}")
                             null
@@ -539,14 +513,8 @@ class BluetoothTransport(private val context: Context) {
                     try {
                         val socket = serverSocket?.accept(30_000) ?: continue
                         val device = socket.remoteDevice
-                        Log.i(TAG, "Accepted connection from ${device.safeName()} (${device.address})")
+                        Log.i(TAG, "Accepted connection from ${device.name} (${device.address})")
                         onPeerConnected(device, socket)
-                    } catch (e: SecurityException) {
-                        if (!running.get()) break
-                        Log.w(TAG, "RFCOMM accept blocked, Bluetooth permission revoked: ${e.message}")
-                        try { serverSocket?.close() } catch (_: IOException) {}
-                        serverSocket = null
-                        Thread.sleep(5_000)
                     } catch (e: IOException) {
                         if (!running.get()) break
                         // A genuine 30s-elapsed accept throws a "timeout" and we
@@ -633,11 +601,8 @@ class BluetoothTransport(private val context: Context) {
                             peer.output.flush()
                         }
                         peer.lastActivity = System.currentTimeMillis()
-                    } catch (e: SecurityException) {
-                        Log.w(TAG, "TX write blocked, Bluetooth permission revoked: ${e.message}")
-                        deadPeers.add(addr)
                     } catch (e: IOException) {
-                        Log.w(TAG, "TX write failed for ${peer.device.safeName()}: ${e.message}")
+                        Log.w(TAG, "TX write failed for ${peer.device.name}: ${e.message}")
                         deadPeers.add(addr)
                     }
                 }
@@ -681,11 +646,8 @@ class BluetoothTransport(private val context: Context) {
                     peer.output.flush()
                 }
                 peer.lastActivity = System.currentTimeMillis()
-            } catch (e: SecurityException) {
-                Log.w(TAG, "sendRaw blocked, Bluetooth permission revoked: ${e.message}")
-                deadPeers.add(addr)
             } catch (e: IOException) {
-                Log.w(TAG, "sendRaw write failed for ${peer.device.safeName()}: ${e.message}")
+                Log.w(TAG, "sendRaw write failed for ${peer.device.name}: ${e.message}")
                 deadPeers.add(addr)
             }
         }
@@ -738,7 +700,7 @@ class BluetoothTransport(private val context: Context) {
         // double-playing every received frame.
         val existing = connectedPeers.putIfAbsent(addr, peer)
         if (existing != null) {
-            Log.i(TAG, "Duplicate audio link to ${device.safeName()} — closing late socket")
+            Log.i(TAG, "Duplicate audio link to ${device.name ?: addr} — closing late socket")
             try { socket.close() } catch (_: IOException) {}
             return
         }
@@ -757,7 +719,7 @@ class BluetoothTransport(private val context: Context) {
         // Start dead peer cleanup
         startDeadPeerMonitor()
 
-        Log.i(TAG, "Peer connected: ${device.safeName()} ($addr), total peers: ${connectedPeers.size}")
+        Log.i(TAG, "Peer connected: ${device.name} ($addr), total peers: ${connectedPeers.size}")
     }
 
     /**
@@ -785,8 +747,6 @@ class BluetoothTransport(private val context: Context) {
             // A completed write proves the link is up, including to older
             // peers that do not send keepalives of their own.
             peer.lastActivity = System.currentTimeMillis()
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Channel sync blocked, Bluetooth permission revoked: ${e.message}")
         } catch (e: IOException) {
             Log.w(TAG, "Channel sync failed: ${e.message}")
         }
@@ -799,7 +759,7 @@ class BluetoothTransport(private val context: Context) {
     private fun startRxThread(peer: ConnectedPeer) {
         Thread {
             Thread.currentThread().name = "bt-rx-${peer.device.address.takeLast(5)}"
-            Log.i(TAG, "RX thread started for ${peer.device.safeName()}")
+            Log.i(TAG, "RX thread started for ${peer.device.name}")
 
             val headerBuf = ByteArray(FRAME_HEADER_SIZE)
 
@@ -836,7 +796,7 @@ class BluetoothTransport(private val context: Context) {
                         payload[2] == CHANNEL_SYNC_MAGIC[2] &&
                         payload[3] == CHANNEL_SYNC_TYPE) {
                         val remoteChannel = payload[4].toInt() and 0xFF
-                        Log.i(TAG, "RX: channel sync received: ch=$remoteChannel from ${peer.device.safeName()}")
+                        Log.i(TAG, "RX: channel sync received: ch=$remoteChannel from ${peer.device.name}")
                         // Optionally sync local channel (or just log for now)
                         continue
                     }
@@ -877,26 +837,15 @@ class BluetoothTransport(private val context: Context) {
                         audioFrameCallback?.invoke(peer.device.address, 0L, 0)
                     }
                 }
-            } catch (e: SecurityException) {
-                if (running.get()) {
-                    Log.w(TAG, "RX blocked, Bluetooth permission revoked: ${e.message}")
-                }
             } catch (e: IOException) {
                 if (running.get()) {
-                    Log.w(TAG, "RX thread error for ${peer.device.safeName()}: ${e.message}")
+                    Log.w(TAG, "RX thread error for ${peer.device.name}: ${e.message}")
                 }
-            } catch (e: RuntimeException) {
-                // A decode/callback failure must not leave a zombie peer
-                // counted forever with TX still writing to it.
-                if (running.get()) {
-                    Log.w(TAG, "RX thread failed for ${peer.device.safeName()}: ${e.message}")
-                }
-            } finally {
-                // Identity-checked: if this socket was already replaced by a
-                // fresh link for the same address, do not close the new one.
-                removePeer(peer.device.address, peer)
             }
-            Log.i(TAG, "RX thread stopped for ${peer.device.safeName()}")
+
+            // Peer disconnected or errored — clean up
+            removePeer(peer.device.address)
+            Log.i(TAG, "RX thread stopped for ${peer.device.name}")
         }.start()
     }
 
@@ -916,18 +865,13 @@ class BluetoothTransport(private val context: Context) {
         }
     }
 
-    private fun removePeer(address: String, expected: ConnectedPeer? = null) {
-        val peer = if (expected == null) {
-            connectedPeers.remove(address) ?: return
-        } else {
-            if (!connectedPeers.remove(address, expected)) return
-            expected
-        }
+    private fun removePeer(address: String) {
+        val peer = connectedPeers.remove(address) ?: return
         peerCount.set(connectedPeers.size)
 
         try { peer.socket.close() } catch (_: IOException) {}
 
-        Log.i(TAG, "Peer removed: ${peer.device.safeName()} ($address), remaining: ${connectedPeers.size}")
+        Log.i(TAG, "Peer removed: ${peer.device.name} ($address), remaining: ${connectedPeers.size}")
 
         refreshState()
         if (connectedPeers.isEmpty()) {
