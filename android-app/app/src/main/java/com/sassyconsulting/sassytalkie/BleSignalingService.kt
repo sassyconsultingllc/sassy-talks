@@ -1064,7 +1064,7 @@ class BleSignalingService(
         val gatt = try {
             device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         } catch (e: SecurityException) {
-{ind}// Permission revoked between scan result and connect: release the
+            // Permission revoked between scan result and connect: release the
             // in-flight slot so a later re-grant can retry, degrade to relay.
             connectingPeers.remove(device.address)
             Log.w(TAG, "connectGatt blocked (permission revoked?) for ${device.address}: ${e.message}")
