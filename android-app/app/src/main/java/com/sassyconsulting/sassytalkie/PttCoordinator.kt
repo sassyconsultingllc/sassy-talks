@@ -84,6 +84,12 @@ class PttCoordinator(
     private val _linkingBluetooth = MutableStateFlow(false)
     val linkingBluetooth = _linkingBluetooth.asStateFlow()
 
+    /** When a peer first read as L2CAP-unsupported (psm=0/no offer), for the
+     *  Android 7-9 explanation notice after a grace period. Messaging only:
+     *  dial/relay behavior is unchanged. Cleared when a dialable offer arrives. */
+    private val _btPeerUnsupportedSinceMs = MutableStateFlow<Long?>(null)
+    val btPeerUnsupportedSinceMs = _btPeerUnsupportedSinceMs.asStateFlow()
+
     /** Presence sensor — set after construction once a Context is available. */
     lateinit var presenceSensor: PresenceSensor
 
@@ -577,8 +583,16 @@ class PttCoordinator(
         // Bluetooth audio channel negotiation: we publish our L2CAP channel on
         // the BLE link, and dial (or await) the peer's once we have read theirs.
         ble?.localL2capOffer = { bt?.let { L2capOffer(it.l2capPsm, it.linkNonce) } }
-        ble?.l2capOfferCallback = { device, psm, nonce -> bt?.onL2capOffer(device, psm, nonce) }
-        ble?.l2capUnavailableCallback = { device -> bt?.onL2capUnavailable(device) }
+        ble?.l2capOfferCallback = { device, psm, nonce ->
+            if (psm > 0) _btPeerUnsupportedSinceMs.value = null
+            bt?.onL2capOffer(device, psm, nonce)
+        }
+        ble?.l2capUnavailableCallback = { device ->
+            if (_btPeerUnsupportedSinceMs.value == null) {
+                _btPeerUnsupportedSinceMs.value = System.currentTimeMillis()
+            }
+            bt?.onL2capUnavailable(device)
+        }
         bt?.audioFrameV2Callback = { peerId, decoded -> onAudioFrameV2(peerId, decoded) }
         bt?.audioFrameCallback = { peerId, epoch, seq -> onAudioFrameReceived(peerId, epoch, seq) }
         bt?.setTxEpoch(selfEpoch)
@@ -2027,6 +2041,7 @@ class PttCoordinator(
         rfcommLinkJob?.cancel()
         rfcommLinkJob = null
         _linkingBluetooth.value = false
+        _btPeerUnsupportedSinceMs.value = null
         _reachingPeer.value = false
         audioPathDegraded.value = false
         probeSentMs.set(0L)
