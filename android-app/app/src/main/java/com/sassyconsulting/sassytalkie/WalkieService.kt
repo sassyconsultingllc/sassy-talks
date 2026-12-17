@@ -30,6 +30,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.sassyconsulting.sassytalkie.BuildConfig
+import com.sassyconsulting.sassytalkie.audio.HeadsetMicRouter
 import com.sassyconsulting.sassytalkie.audio.RxAudioRouteKeeper
 import com.sassyconsulting.sassytalkie.debug.AudioTelemetry
 import com.sassyconsulting.sassytalkie.license.Entitlements
@@ -123,6 +124,9 @@ class WalkieService : Service() {
     private var inboundAudioWatchJob: Job? = null
     private var processLifecycleObserver: DefaultLifecycleObserver? = null
     private var rxRouteKeeper: RxAudioRouteKeeper? = null
+    /** BT headset mic pin, burst-scoped only (line free when idle). */
+    private var headsetMicRouter: HeadsetMicRouter? = null
+    private var headsetMicReleaseJob: Job? = null
     @Volatile private var rxRouteActive = false
     @Volatile private var txRouteActive = false
     /** Jitter frames preferred while the UI process is in the foreground. */
@@ -710,9 +714,13 @@ class WalkieService : Service() {
                 txRouteActive = active
                 updateRouteKeeper()
                 if (active) {
+                    // Pin BT headset mic before native pttStart (READY_ACK
+                    // wait gives SCO time to connect); no-op without headset.
+                    engageHeadsetMic()
                     requestRadioAudioFocus()
                 } else if (!rxRouteActive) {
                     abandonRadioAudioFocus()
+                    scheduleHeadsetMicRelease()
                 }
             }
         }
@@ -1012,6 +1020,7 @@ class WalkieService : Service() {
         renewActivityWakeLock()
         rxRouteActive = true
         updateRouteKeeper()
+        engageHeadsetMic()
         if (!hasAudioFocus) requestRadioAudioFocus()
         try { SassyTalkNative.reassertRxRoute() } catch (_: Throwable) {}
         rxWakeHoldJob?.cancel()
@@ -1039,6 +1048,7 @@ class WalkieService : Service() {
             abandonRadioAudioFocus()
             rxRouteActive = false
             updateRouteKeeper()
+            if (!txRouteActive) releaseHeadsetMic()
         }
     }
 
@@ -1127,10 +1137,35 @@ class WalkieService : Service() {
     }
 
     private fun stopRxAudioRouteKeeper() {
+        releaseHeadsetMic()
         rxRouteKeeper?.stop()
         rxRouteKeeper = null
         rxRouteActive = false
         txRouteActive = false
+    }
+
+    /** Burst-scoped BT headset mic: engage on TX/RX, release after the
+     *  same ~5s tail as RX stay-hot so back-to-back replies keep the
+     *  headset, then the line is free. Main thread only. */
+    private fun engageHeadsetMic() {
+        headsetMicReleaseJob?.cancel()
+        headsetMicReleaseJob = null
+        if (headsetMicRouter == null) headsetMicRouter = HeadsetMicRouter(this)
+        headsetMicRouter?.engage()
+    }
+
+    private fun scheduleHeadsetMicRelease() {
+        headsetMicReleaseJob?.cancel()
+        headsetMicReleaseJob = serviceScope.launch(Dispatchers.Main.immediate) {
+            delay(RX_STAY_HOT_MS)
+            if (!txRouteActive && !rxRouteActive) releaseHeadsetMic()
+        }
+    }
+
+    private fun releaseHeadsetMic() {
+        headsetMicReleaseJob?.cancel()
+        headsetMicReleaseJob = null
+        headsetMicRouter?.release()
     }
 
     private fun updateRouteKeeper() {

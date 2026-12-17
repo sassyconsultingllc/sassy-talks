@@ -55,6 +55,7 @@ class PttAudioPipeline(
         val frameDbfs: Float,
     )
 
+    private val appContext = context.applicationContext
     val gate = MicGate(sampleRateHz, frameSizeSamples)
     private val quirks = DeviceQuirks.current()
     private val router = AudioOutputRouter(context)
@@ -210,10 +211,7 @@ class PttAudioPipeline(
             frameSizeSamples * 2 * 8,
         )
 
-        val chain = buildList {
-            quirks.preferredAudioSource?.let { add(it) }
-            addAll(quirks.sourceFallbackChain.filter { it != quirks.preferredAudioSource })
-        }
+        val chain = DeviceQuirks.sourceChainFor(quirks, hasBluetoothHeadsetMic())
 
         for (src in chain) {
             try {
@@ -232,6 +230,23 @@ class PttAudioPipeline(
             } catch (_: Throwable) { /* try next source */ }
         }
         return null
+    }
+
+    private fun hasBluetoothHeadsetMic(): Boolean = try {
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE)
+            as? android.media.AudioManager
+        if (am == null) {
+            false
+        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            HeadsetMicPolicy.hasBluetoothMicDevice(
+                am.availableCommunicationDevices.map { it.type }.toIntArray()
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn
+        }
+    } catch (_: Throwable) {
+        false
     }
 
     private fun sourceName(src: Int): String = when (src) {
