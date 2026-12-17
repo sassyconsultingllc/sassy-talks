@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.util.Log
 import com.sassyconsulting.sassytalkie.AudioFrameV2
+import com.sassyconsulting.sassytalkie.BtPeerLiveness
 import com.sassyconsulting.sassytalkie.SassyTalkNative
 import java.io.IOException
 import java.io.InputStream
@@ -131,8 +132,15 @@ class BluetoothTransport(private val context: Context) {
         val socket: BluetoothSocket,
         val input: InputStream,
         val output: OutputStream,
-        @Volatile var lastActivity: Long = System.currentTimeMillis()
-    )
+    ) {
+        // RX-only liveness. Deliberately NOT updated by local writes: a
+        // successful write into the local socket buffer is not evidence
+        // the peer exists (half-open links buffer keepalives happily),
+        // and stamping it here is what made dead peers immortal. Only a
+        // frame arriving from the peer — audio, probe echo, or its
+        // channel-sync keepalive — moves the deadline.
+        val liveness = BtPeerLiveness(System.currentTimeMillis())
+    }
 
     private val connectedPeers = ConcurrentHashMap<String, ConnectedPeer>()
     // Transport lifecycle flag: gates the per-peer RX threads and the
@@ -600,7 +608,8 @@ class BluetoothTransport(private val context: Context) {
                             peer.output.write(frameData)
                             peer.output.flush()
                         }
-                        peer.lastActivity = System.currentTimeMillis()
+                        // Local write success is not liveness evidence.
+                        peer.liveness.noteLocalWrite(System.currentTimeMillis())
                     } catch (e: IOException) {
                         Log.w(TAG, "TX write failed for ${peer.device.name}: ${e.message}")
                         deadPeers.add(addr)
@@ -645,7 +654,7 @@ class BluetoothTransport(private val context: Context) {
                     peer.output.write(frame)
                     peer.output.flush()
                 }
-                peer.lastActivity = System.currentTimeMillis()
+                peer.liveness.noteLocalWrite(System.currentTimeMillis())
             } catch (e: IOException) {
                 Log.w(TAG, "sendRaw write failed for ${peer.device.name}: ${e.message}")
                 deadPeers.add(addr)
@@ -744,9 +753,11 @@ class BluetoothTransport(private val context: Context) {
                 peer.output.write(syncMsg)
                 peer.output.flush()
             }
-            // A completed write proves the link is up, including to older
-            // peers that do not send keepalives of their own.
-            peer.lastActivity = System.currentTimeMillis()
+            // A completed write proves only that the local buffer accepted
+            // the bytes — on a half-open link it proves nothing about the
+            // peer. Liveness comes from the peer's own frames arriving
+            // (its channel-sync keepalive lands in the RX thread).
+            peer.liveness.noteLocalWrite(System.currentTimeMillis())
         } catch (e: IOException) {
             Log.w(TAG, "Channel sync failed: ${e.message}")
         }
@@ -784,7 +795,12 @@ class BluetoothTransport(private val context: Context) {
                     val payload = ByteArray(frameLen)
                     readFully(peer.input, payload, frameLen)
 
-                    peer.lastActivity = System.currentTimeMillis()
+                    // The ONLY liveness update in the transport: a full
+                    // frame arrived from the peer. This covers audio,
+                    // probe echoes, and the channel-sync keepalive handled
+                    // just below — an idle peer's sync every 3 s is what
+                    // keeps a healthy silent link from looking dead.
+                    peer.liveness.noteRx(System.currentTimeMillis())
 
                     // Check if it's a channel sync message: reserved 5-byte
                     // control frame [0xFF][0xFF][0x53][0x01][channel]. The full
@@ -867,6 +883,24 @@ class BluetoothTransport(private val context: Context) {
 
     private fun removePeer(address: String) {
         val peer = connectedPeers.remove(address) ?: return
+        finishRemovePeer(address, peer)
+    }
+
+    /**
+     * Remove only if [expected] is still the peer filed under [address],
+     * so the dead-peer sweep cannot close a fresh link that replaced the
+     * dead one under the same address between snapshot and removal.
+     * Removal closes the socket, drops the peer count (so canTransmit,
+     * which derives from connectedPeerCount, stops being satisfied by
+     * this peer), refreshes state, and notifies native when the last
+     * peer goes — see finishRemovePeer.
+     */
+    private fun removePeer(address: String, expected: ConnectedPeer) {
+        if (!connectedPeers.remove(address, expected)) return
+        finishRemovePeer(address, expected)
+    }
+
+    private fun finishRemovePeer(address: String, peer: ConnectedPeer) {
         peerCount.set(connectedPeers.size)
 
         try { peer.socket.close() } catch (_: IOException) {}
@@ -901,14 +935,19 @@ class BluetoothTransport(private val context: Context) {
                     sendChannelSync(peer)
                 }
 
+                // Dead = nothing RECEIVED for the timeout. Our own
+                // keepalive writes above deliberately do not count: that
+                // was the self-defeating half-open bug. The peer's own
+                // channel-sync (sent by its monitor every 3 s, stamped in
+                // our RX thread) is the idle-link evidence.
                 val now = System.currentTimeMillis()
-                val deadPeers = connectedPeers.filter { (_, peer) ->
-                    now - peer.lastActivity > DEAD_PEER_TIMEOUT_MS
-                }.keys.toList()
+                val deadPeers = connectedPeers.entries.filter { (_, peer) ->
+                    peer.liveness.isDead(now, DEAD_PEER_TIMEOUT_MS)
+                }
 
-                for (addr in deadPeers) {
-                    Log.w(TAG, "Dead peer detected: $addr (no activity for ${DEAD_PEER_TIMEOUT_MS}ms)")
-                    removePeer(addr)
+                for ((addr, peer) in deadPeers) {
+                    Log.w(TAG, "Dead peer detected: $addr (nothing received for ${DEAD_PEER_TIMEOUT_MS}ms)")
+                    removePeer(addr, peer)
                 }
             }
             deadPeerMonitorRunning.set(false)
