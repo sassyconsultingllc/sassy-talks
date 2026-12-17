@@ -25,6 +25,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Walkie reachability: without an exemption, aggressive OEM battery
+         managers kill the radio and peers cannot reach this phone until the
+         app is reopened. Requested in-app from Settings, user-granted. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Bluetooth (Classic + BLE) -->
     <!-- Legacy BLUETOOTH/BLUETOOTH_ADMIN are only needed pre-31. -->

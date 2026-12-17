@@ -58,6 +58,7 @@ private const val KEY_NOISE_SUPPRESSION = "noise_suppression"
 // Sealed sender — blind the relay's room/peer/device metadata behind per-epoch
 // HKDF handles. Default off; coordinated (all peers must enable + share the key).
 private const val KEY_SEALED_SENDER = "sealed_sender"
+private const val KEY_BATTERY_PROMPT_DISMISSED_AT = "battery_prompt_dismissed_at"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -99,6 +100,29 @@ fun SettingsScreen(
     }
     var noiseSuppression by remember { mutableStateOf(prefs.getBoolean(KEY_NOISE_SUPPRESSION, false)) }
     var sealedSender by remember { mutableStateOf(prefs.getBoolean(KEY_SEALED_SENDER, false)) }
+    // Battery-optimization exemption: without it, aggressive OEM battery
+    // managers kill the radio and this phone is unreachable until reopened.
+    fun isBatteryExempt(): Boolean = try {
+        val pm = context.getSystemService(Context.POWER_SERVICE)
+            as? android.os.PowerManager
+        pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+    } catch (_: Throwable) {
+        false
+    }
+    var batteryExempt by remember { mutableStateOf(isBatteryExempt()) }
+    var batteryPromptDismissedAt by remember {
+        mutableLongStateOf(prefs.getLong(KEY_BATTERY_PROMPT_DISMISSED_AT, 0L))
+    }
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                batteryExempt = isBatteryExempt()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(Unit) {
         // Apply the persisted preference to native on screen entry — the
         // native side resets to default (off) whenever the audio cache is
@@ -119,6 +143,82 @@ fun SettingsScreen(
                 .verticalScroll(scrollState)
                 .padding(horizontal = 20.dp)
         ) {
+            // Reliability — battery-optimization exemption prompt.
+            SettingsCard(title = "Reliability") {
+                if (batteryExempt) {
+                    Text(
+                        text = "Battery optimization is off for Sassy-Talk — " +
+                            "the radio can stay reachable in the background.",
+                        fontSize = 12.sp,
+                        color = TextMuted,
+                    )
+                } else if (com.sassyconsulting.sassytalkie.BatteryExemptionPolicy.shouldPrompt(
+                        isIgnoringBatteryOptimizations = batteryExempt,
+                        dismissedAtMs = batteryPromptDismissedAt,
+                        nowMs = System.currentTimeMillis(),
+                    )
+                ) {
+                    Text(
+                        text = "Some phones kill background apps to save battery. " +
+                            "If that happens, peers cannot reach this radio until " +
+                            "you reopen Sassy-Talk. Allow unrestricted battery use " +
+                            "to stay reachable.",
+                        fontSize = 12.sp,
+                        color = TextGray,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            try {
+                                context.startActivity(
+                                    Intent(
+                                        android.provider.Settings
+                                            .ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        android.net.Uri.parse("package:" + context.packageName),
+                                    )
+                                )
+                            } catch (_: Exception) {
+                                try {
+                                    context.startActivity(
+                                        Intent(
+                                            android.provider.Settings
+                                                .ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                                        )
+                                    )
+                                } catch (_: Exception) { /* no settings activity */ }
+                            }
+                        }) { Text("Allow unrestricted", fontSize = 12.sp) }
+                        TextButton(onClick = {
+                            batteryPromptDismissedAt = System.currentTimeMillis()
+                            prefs.edit().putLong(
+                                KEY_BATTERY_PROMPT_DISMISSED_AT,
+                                batteryPromptDismissedAt,
+                            ).apply()
+                        }) { Text("Not now", fontSize = 12.sp, color = TextMuted) }
+                    }
+                } else {
+                    Text(
+                        text = "Battery optimization may stop the radio in the " +
+                            "background. You can allow unrestricted use in system " +
+                            "battery settings.",
+                        fontSize = 12.sp,
+                        color = TextMuted,
+                    )
+                    TextButton(onClick = {
+                        try {
+                            context.startActivity(
+                                Intent(
+                                    android.provider.Settings
+                                        .ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                                )
+                            )
+                        } catch (_: Exception) { /* no settings activity */ }
+                    }) { Text("Open battery settings", fontSize = 12.sp, color = Cyan) }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
             // PTT Settings
             SettingsCard(title = "Push-to-Talk") {
                 SettingsToggle(
