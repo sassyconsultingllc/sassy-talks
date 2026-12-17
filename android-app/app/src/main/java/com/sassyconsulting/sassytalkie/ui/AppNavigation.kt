@@ -106,14 +106,14 @@ fun AppNavigation(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "Sassy-Talk needs microphone and camera\npermissions to function.",
+                    text = "Sassy-Talk needs microphone permission\nto function. Camera is optional —\nit is only used for QR pairing.",
                     fontSize = 14.sp,
                     color = TextGray,
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Bluetooth and notifications are optional —\nyou can enable them later in system settings.",
+                    text = "Bluetooth, camera and notifications are optional —\nyou can enable them later in system settings.",
                     fontSize = 12.sp,
                     color = TextMuted,
                     textAlign = TextAlign.Center
