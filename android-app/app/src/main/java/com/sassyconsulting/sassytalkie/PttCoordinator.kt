@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import com.sassyconsulting.sassytalkie.service.BluetoothTransport
 
 /**
@@ -212,7 +213,11 @@ class PttCoordinator(
     val peerReachFailed = MutableStateFlow(false)
 
     /** Timestamp (ms) when the probe frame was sent; 0 means no probe in-flight. */
-    @Volatile private var probeSentMs = 0L
+    // Send time of the in-flight probe, 0 when none. Every peer echoes the
+    // probe, on its own transport thread, so whoever consumes it must claim it
+    // atomically: a check-then-clear let the second echo read the cleared 0
+    // and report an RTT of "now - 0", marking the audio path degraded.
+    private val probeSentMs = AtomicLong(0L)
 
     /** Timeout job for in-flight probe — cancelled when echo arrives. */
     private var probeTimeoutJob: Job? = null
@@ -959,9 +964,10 @@ class PttCoordinator(
     fun sendAudioProbe() {
         val silence = ByteArray(320) // 20ms at 16kHz 16-bit mono
         val frame = AudioFrameV2.encode(PROBE_EPOCH, PROBE_SEQ, silence)
-        probeSentMs = System.currentTimeMillis()
+        val sentAt = System.currentTimeMillis()
+        probeSentMs.set(sentAt)
         audioPathDegraded.value = false
-        Log.d(TAG, "Probe sent at $probeSentMs")
+        Log.d(TAG, "Probe sent at $sentAt")
         // The probe must measure the RFCOMM audio path, so it goes over BT (not
         // cellular). sendRaw writes directly to the RFCOMM socket without the
         // length prefix startTxPump adds; the receiver picks it up by reading
@@ -971,9 +977,8 @@ class PttCoordinator(
         probeTimeoutJob?.cancel()
         probeTimeoutJob = scope.launch {
             delay(800)
-            if (probeSentMs > 0) {
+            if (probeSentMs.getAndSet(0L) > 0) {
                 audioPathDegraded.value = true
-                probeSentMs = 0
                 Log.w(TAG, "Probe timeout — audioPathDegraded=true")
             }
         }
@@ -996,12 +1001,12 @@ class PttCoordinator(
             }
             decoded.epoch == PROBE_EPOCH && decoded.seq == PROBE_ECHO_SEQ -> {
                 // We are the sender — measure RTT (drop if no probe in flight)
-                if (probeSentMs == 0L) {
+                val sentAt = probeSentMs.getAndSet(0L)
+                if (sentAt == 0L) {
                     Log.w(TAG, "Spurious probe echo from $peerId — no probe in flight, dropping")
                     return
                 }
-                val rtt = System.currentTimeMillis() - probeSentMs
-                probeSentMs = 0
+                val rtt = System.currentTimeMillis() - sentAt
                 probeTimeoutJob?.cancel()
                 probeTimeoutJob = null
                 audioPathDegraded.value = rtt > 400
@@ -2024,7 +2029,7 @@ class PttCoordinator(
         _linkingBluetooth.value = false
         _reachingPeer.value = false
         audioPathDegraded.value = false
-        probeSentMs = 0
+        probeSentMs.set(0L)
         probeTimeoutJob?.cancel()
         probeTimeoutJob = null
         eotTimeoutJob?.cancel()
