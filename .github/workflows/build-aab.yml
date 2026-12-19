@@ -39,9 +39,18 @@ env:
   # bundled libopus in audiopus_sys 0.2.2 still declares.
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
+permissions:
+  contents: read
+
+# Never cancel an in-flight build: a dispatch may be mid-upload to Play.
+concurrency:
+  group: build-aab-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-aab:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
