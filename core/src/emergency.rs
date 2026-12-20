@@ -187,9 +187,12 @@ impl EmergencySignal {
             flags |= FLAG_HAS_NOTE;
         }
 
-        let sender = self.sender_id.as_bytes();
-        // sender_id length prefix is a u8; clamp defensively.
-        let sender_len = sender.len().min(u8::MAX as usize);
+        // sender_id length prefix is a u8; clamp on a UTF-8 char boundary so
+        // a long multi-byte name never yields bytes the receiver rejects as
+        // invalid UTF-8 (which would silently drop the beacon).
+        let sender_owned = truncate_utf8(&self.sender_id, u8::MAX as usize);
+        let sender = sender_owned.as_bytes();
+        let sender_len = sender.len();
 
         let mut p = Vec::with_capacity(3 + 8 + 1 + sender_len + 8 + 1 + 32);
         p.push(SIGNAL_VERSION);
@@ -288,8 +291,9 @@ impl EmergencyClear {
     }
 
     fn encode_payload(&self) -> Vec<u8> {
-        let sender = self.sender_id.as_bytes();
-        let sender_len = sender.len().min(u8::MAX as usize);
+        let sender_owned = truncate_utf8(&self.sender_id, u8::MAX as usize);
+        let sender = sender_owned.as_bytes();
+        let sender_len = sender.len();
         let mut p = Vec::with_capacity(1 + 8 + 1 + sender_len);
         p.push(CLEAR_VERSION);
         p.extend_from_slice(&self.timestamp_ms.to_le_bytes());
@@ -435,6 +439,17 @@ impl EmergencyState {
         }
         active.last_beacon_ms = now_ms;
         active.signal.timestamp_ms = now_ms;
+        Some(active.signal.encode())
+    }
+
+    /// Drop the coordinate and note from the active beacon and return the
+    /// re-encoded frame. Used when a beacon can no longer be sealed (session
+    /// key gone mid-emergency): the distress call keeps going out, but never
+    /// with a location or free text in the clear. `None` when inactive.
+    pub fn redact_private(&mut self) -> Option<Vec<u8>> {
+        let active = self.active.as_mut()?;
+        active.signal.coord = None;
+        active.signal.note = None;
         Some(active.signal.encode())
     }
 
@@ -818,6 +833,38 @@ mod tests {
         assert_eq!(tlv.opcode, OP_EMERGENCY_CLEAR);
         let back = EmergencyClear::decode(tlv.payload).unwrap();
         assert_eq!(back, clr);
+    }
+
+    #[test]
+    fn redact_private_strips_coord_and_note() {
+        let mut st = EmergencyState::new("alice");
+        st.activate_with(
+            EmergencyKind::Sos,
+            1_000,
+            Some(FixedCoord::from_degrees(43.3, -89.7)),
+            Some("leg injury".into()),
+        );
+        let frame = st.redact_private().expect("active");
+        let tlv = protocol::parse_tlv(&frame).unwrap();
+        let back = EmergencySignal::decode(tlv.payload).unwrap();
+        assert!(back.coord.is_none());
+        assert!(back.note.is_none());
+        // Later re-broadcasts stay redacted.
+        let again = st.tick(1_000 + DEFAULT_BEACON_INTERVAL_MS).unwrap();
+        let back = EmergencySignal::decode(protocol::parse_tlv(&again).unwrap().payload).unwrap();
+        assert!(back.coord.is_none() && back.note.is_none());
+        assert!(EmergencyState::new("x").redact_private().is_none());
+    }
+
+    #[test]
+    fn long_multibyte_sender_is_truncated_on_char_boundary() {
+        let name: String = std::iter::repeat('\u{00e9}').take(200).collect(); // 400 bytes
+        let sig = EmergencySignal::new(name, EmergencyKind::Sos, 1, None, None);
+        let frame = sig.encode();
+        let back = EmergencySignal::decode(protocol::parse_tlv(&frame).unwrap().payload)
+            .expect("receiver must accept a truncated multi-byte sender");
+        assert!(back.sender_id.len() <= 255);
+        assert!(back.sender_id.chars().all(|c| c == '\u{00e9}'));
     }
 
     #[test]

@@ -3802,6 +3802,27 @@ fn seal_emergency_frame(guard: &JniAppState, frame: &[u8]) -> Option<Vec<u8>> {
     Some(crate::protocol::encode_tlv(tlv.opcode, &sealed))
 }
 
+/// Seal an emergency beacon, or — when sealing is impossible (no session key,
+/// key cleared mid-emergency, transport lock poisoned) — permanently strip the
+/// coordinates and note from the active signal and send the bare distress
+/// call. A beacon that was built expecting a seal must never fall back to its
+/// private payload in the clear (NATIVE-020).
+fn seal_or_redact_emergency(guard: &mut JniAppState, frame: Vec<u8>) -> Vec<u8> {
+    if let Some(sealed) = seal_emergency_frame(guard, &frame) {
+        return sealed;
+    }
+    let had_private = guard
+        .emergency
+        .active_signal()
+        .map_or(false, |s| s.coord.is_some() || s.note.is_some());
+    if had_private {
+        warn!("Emergency: beacon not sealable — coordinates/note redacted");
+        guard.emergency.redact_private().unwrap_or(frame)
+    } else {
+        frame
+    }
+}
+
 /// True when a session key exists to seal a beacon payload.
 fn emergency_can_seal(guard: &JniAppState) -> bool {
     guard.state_machine.as_ref().map_or(false, |sm| {
@@ -3869,7 +3890,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     let frame = guard
         .emergency
         .activate_with(kind, now_ms as u64, coord, note);
-    let out = seal_emergency_frame(&guard, &frame).unwrap_or(frame);
+    let out = seal_or_redact_emergency(&mut guard, frame);
 
     info!(
         "Emergency ACTIVATED kind={:?} sealed={} coord={}",
@@ -3901,7 +3922,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         Some(f) => f,
         None => return std::ptr::null_mut(),
     };
-    let out = seal_emergency_frame(&guard, &frame).unwrap_or(frame);
+    let out = seal_or_redact_emergency(&mut guard, frame);
 
     match env.byte_array_from_slice(&out) {
         Ok(arr) => arr.into_raw(),
