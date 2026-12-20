@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -87,6 +88,12 @@ fun AppNavigation(
     // expired/invalid invites looking like the tap did nothing.
     var inviteError by remember { mutableStateOf<String?>(null) }
     var inviteErrorReturn by remember { mutableStateOf(Screen.Auth) }
+    // An invite that would replace a live channel waits here for the user's
+    // explicit Join (ANDROID-CORE-009): any web page or app can fire the
+    // invite deep link, so a tap alone must not move a responder off their
+    // channel.
+    var inviteConfirm by remember { mutableStateOf<Pair<String, Screen>?>(null) }
+    val inviteScope = rememberCoroutineScope()
     var profileSetState by remember { mutableStateOf(false) }
 
     // One AutoConnectManager per process, shared with WalkieService so the
@@ -182,6 +189,54 @@ fun AppNavigation(
         }
     }
 
+    suspend fun applyInvite(json: String, returnScreen: Screen) {
+        val imported = withContext(Dispatchers.IO) {
+            SassyTalkNative.importSessionFromQR(json)
+        }
+        if (imported) {
+            // Force a cellular WS teardown+reconnect so the relay
+            // attaches to the imported session_id's room. Rust
+            // updates the room target internally on import, but
+            // the live WS stays bound to the OLD room until
+            // explicitly reconnected — without this, joiner and
+            // host land on different rooms and never see audio.
+            walkieService?.forceCellularReconnect()
+            // Pull the host's device name + channel out of the
+            // just-imported QR JSON so the user knows WHICH
+            // session they joined. The old "Joined session"
+            // toast left them guessing.
+            val ctx = describeImportedSession(json)
+            Toast.makeText(context, ctx, Toast.LENGTH_LONG).show()
+            // Go straight onto the radio. Tapping an invite link is
+            // the join gesture; parking on Auth so the user could
+            // press Continue made every invite a two-step join and
+            // read as "the link didn't work" — the toast already
+            // names the host and channel, so nothing is hidden.
+            //
+            // autoConnect.disconnect() mirrors what the Continue
+            // button does: it tears the relay client down so
+            // MainScreen's auto-connect re-runs against the newly
+            // imported session_id instead of the previous room.
+            // Without it the joiner sits on the radio screen bound
+            // to the wrong room — connected, and silent.
+            //
+            // Invite links still don't bypass the entitlement gate:
+            // a locked build stays on the gate.
+            authRefreshNonce++
+            if (entitled) {
+                autoConnect.disconnect()
+                currentScreen = Screen.Main
+            } else {
+                currentScreen = Screen.Gate
+            }
+        } else {
+            inviteErrorReturn = returnScreen
+            inviteError = InviteLink.userMessage(
+                InviteLink.Failure.ImportFailed,
+            )
+        }
+    }
+
     // Process an incoming share-link URI once the native side is ready.
     // Fires for both initial launch (cold start via VIEW intent) and warm
     // re-entry (onNewIntent → pendingShareUri changes while running).
@@ -194,7 +249,8 @@ fun AppNavigation(
             // success we go straight to the radio (below): tapping an invite is
             // already an explicit "join this" gesture, so asking the user to
             // then find and press Continue is a second confirmation of a
-            // decision they just made. (Locked builds stay on the gate.)
+            // decision they just made. (Locked builds stay on the gate.) An
+            // invite that would replace a live channel asks first, below.
             if (entitled) currentScreen = Screen.Auth
             val result = withContext(Dispatchers.IO) {
                 SessionShareLink.importFromShareUri(uri)
@@ -223,50 +279,14 @@ fun AppNavigation(
                         onShareConsumed()
                         return@LaunchedEffect
                     }
-                    val imported = withContext(Dispatchers.IO) {
-                        SassyTalkNative.importSessionFromQR(result.json)
+                    val replacesLiveChannel = withContext(Dispatchers.IO) {
+                        !SassyTalkNative.getSessionId().isNullOrBlank()
                     }
-                    if (imported) {
-                        // Force a cellular WS teardown+reconnect so the relay
-                        // attaches to the imported session_id's room. Rust
-                        // updates the room target internally on import, but
-                        // the live WS stays bound to the OLD room until
-                        // explicitly reconnected — without this, joiner and
-                        // host land on different rooms and never see audio.
-                        walkieService?.forceCellularReconnect()
-                        // Pull the host's device name + channel out of the
-                        // just-imported QR JSON so the user knows WHICH
-                        // session they joined. The old "Joined session"
-                        // toast left them guessing.
-                        val ctx = describeImportedSession(result.json)
-                        Toast.makeText(context, ctx, Toast.LENGTH_LONG).show()
-                        // Go straight onto the radio. Tapping an invite link is
-                        // the join gesture; parking on Auth so the user could
-                        // press Continue made every invite a two-step join and
-                        // read as "the link didn't work" — the toast already
-                        // names the host and channel, so nothing is hidden.
-                        //
-                        // autoConnect.disconnect() mirrors what the Continue
-                        // button does: it tears the relay client down so
-                        // MainScreen's auto-connect re-runs against the newly
-                        // imported session_id instead of the previous room.
-                        // Without it the joiner sits on the radio screen bound
-                        // to the wrong room — connected, and silent.
-                        //
-                        // Invite links still don't bypass the entitlement gate:
-                        // a locked build stays on the gate.
-                        authRefreshNonce++
-                        if (entitled) {
-                            autoConnect.disconnect()
-                            currentScreen = Screen.Main
-                        } else {
-                            currentScreen = Screen.Gate
-                        }
+                    if (replacesLiveChannel) {
+                        currentScreen = if (entitled) returnScreen else Screen.Gate
+                        inviteConfirm = result.json to returnScreen
                     } else {
-                        inviteErrorReturn = returnScreen
-                        inviteError = InviteLink.userMessage(
-                            InviteLink.Failure.ImportFailed,
-                        )
+                        applyInvite(result.json, returnScreen)
                     }
                 }
                 is SessionShareLink.Result.Err -> {
@@ -391,6 +411,40 @@ fun AppNavigation(
             Screen.Settings -> currentScreen = Screen.Main
             else -> {}
         }
+    }
+
+    inviteConfirm?.let { (json, returnScreen) ->
+        val sosActive = walkieService?.pttCoordinator?.selfEmergencyActive
+            ?.collectAsState()?.value == true
+        val target = describeImportedSession(json).removePrefix("Joined ")
+        AlertDialog(
+            onDismissRequest = { inviteConfirm = null },
+            title = { Text(if (sosActive) "Clear your SOS first" else "Switch channel?") },
+            text = {
+                Text(
+                    if (sosActive) {
+                        "This invite would move you to $target. Your SOS is active on " +
+                            "your current channel, so it stays there until you clear it."
+                    } else {
+                        "This invite moves you to $target and leaves your current " +
+                            "channel. Only join if you trust who sent it."
+                    },
+                )
+            },
+            confirmButton = {
+                if (!sosActive) {
+                    TextButton(onClick = {
+                        inviteConfirm = null
+                        inviteScope.launch { applyInvite(json, returnScreen) }
+                    }) { Text("Join") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { inviteConfirm = null }) {
+                    Text(if (sosActive) "OK" else "Stay here")
+                }
+            },
+        )
     }
 
     inviteError?.let { message ->
