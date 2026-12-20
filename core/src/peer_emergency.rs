@@ -7,9 +7,10 @@
 //! OP_EMERGENCY_CLEAR on the floor (DESKTOP-IOS-004/043). The rules here mirror
 //! Android so every platform agrees on who is in distress:
 //!
-//! - The beacon arrives inside an authenticated control envelope, so the
-//!   envelope's sender (`authenticated_peer`) is trusted; the sender id inside
-//!   the payload is only a label.
+//! - The beacon arrives inside an authenticated control envelope, so incidents
+//!   are keyed by the envelope's sender (`authenticated_peer`). The name inside
+//!   the payload is only a display label: two phones both named "Pixel 8" are
+//!   two incidents, and nobody can pre-register someone else's name.
 //! - A clear is accepted only from the peer that raised the emergency and only
 //!   when it is not older than the active beacon, so a room member cannot
 //!   silence someone else's SOS.
@@ -25,12 +26,15 @@ pub const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_FUTURE_MS: u64 = 60 * 60 * 1000;
 /// Bound on tracked incidents so a hostile room member cannot grow memory.
 pub const MAX_TRACKED: usize = 64;
+/// When the table is full, an incident with no beacon for this long gives way
+/// to a new one (beacons repeat every 5 s while an SOS is live).
+pub const SILENT_EVICT_MS: u64 = 2 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PeerEmergency {
-    /// Label from the beacon payload (falls back to the authenticated peer).
+    /// Display label from the beacon payload (falls back to `raised_by`).
     pub sender: String,
-    /// The authenticated control-envelope sender that raised it.
+    /// The authenticated control-envelope sender: the incident's identity.
     pub raised_by: String,
     /// "sos", "mandown", "medical", ... as `EmergencyKind` names it.
     pub kind: String,
@@ -92,22 +96,16 @@ impl PeerEmergencies {
             let Ok(clear) = EmergencyClear::decode(body) else {
                 return PeerEmergencyEvent::Rejected("malformed");
             };
-            let key = if clear.sender_id.is_empty() {
-                authenticated_peer.to_string()
-            } else {
-                clear.sender_id
-            };
-            let Some(active) = self.active.get(&key) else {
+            // Only the raiser's own envelope can clear its incident.
+            let Some(active) = self.active.get(authenticated_peer) else {
                 return PeerEmergencyEvent::Rejected("not_active");
             };
-            if active.raised_by != authenticated_peer {
-                return PeerEmergencyEvent::Rejected("not_raiser");
-            }
             if clear.timestamp_ms < active.timestamp_ms {
                 return PeerEmergencyEvent::Rejected("older_than_beacon");
             }
-            self.active.remove(&key);
-            return PeerEmergencyEvent::Cleared { sender: key };
+            let label = active.sender.clone();
+            self.active.remove(authenticated_peer);
+            return PeerEmergencyEvent::Cleared { sender: label };
         }
 
         let Ok(signal) = EmergencySignal::decode(body) else {
@@ -133,12 +131,8 @@ impl PeerEmergencies {
             None => (None, None),
         };
 
-        if let Some(existing) = self.active.get_mut(&sender) {
-            // The first raiser owns the incident; a beacon naming the same
-            // sender from another peer refreshes nothing.
-            if existing.raised_by != authenticated_peer {
-                return PeerEmergencyEvent::Rejected("not_raiser");
-            }
+        if let Some(existing) = self.active.get_mut(authenticated_peer) {
+            existing.sender = sender;
             existing.timestamp_ms = existing.timestamp_ms.max(ts);
             existing.last_beacon_ms = now_ms;
             existing.kind = kind_name(signal.kind);
@@ -154,7 +148,18 @@ impl PeerEmergencies {
         }
 
         if self.active.len() >= MAX_TRACKED {
-            return PeerEmergencyEvent::Rejected("full");
+            let quietest = self
+                .active
+                .iter()
+                .min_by_key(|(_, e)| e.last_beacon_ms)
+                .filter(|(_, e)| now_ms.saturating_sub(e.last_beacon_ms) > SILENT_EVICT_MS)
+                .map(|(k, _)| k.clone());
+            match quietest {
+                Some(k) => {
+                    self.active.remove(&k);
+                }
+                None => return PeerEmergencyEvent::Rejected("full"),
+            }
         }
         let e = PeerEmergency {
             sender: sender.clone(),
@@ -167,7 +172,8 @@ impl PeerEmergencies {
             sealed,
             last_beacon_ms: now_ms,
         };
-        self.active.insert(sender, e.clone());
+        self.active
+            .insert(authenticated_peer.to_string(), e.clone());
         PeerEmergencyEvent::Raised(e)
     }
 
@@ -252,21 +258,42 @@ mod tests {
     }
 
     #[test]
-    fn another_member_cannot_clear_or_hijack_an_sos() {
+    fn another_member_cannot_clear_and_same_names_are_separate_incidents() {
         let mut r = PeerEmergencies::new();
-        let (op, p) = sos("alice", NOW);
+        let (op, p) = sos("Pixel 8", NOW);
         r.on_frame("peer-a", op, &p, none, NOW);
-        let (op, p) = payload(&EmergencyClear::new("alice", NOW + 1).encode());
+        let (op, p) = payload(&EmergencyClear::new("Pixel 8", NOW + 1).encode());
         assert_eq!(
             r.on_frame("peer-b", op, &p, none, NOW + 1),
-            PeerEmergencyEvent::Rejected("not_raiser")
+            PeerEmergencyEvent::Rejected("not_active")
         );
-        let (op, p) = sos("alice", NOW + 2);
-        assert_eq!(
+        // A second phone with the same name raises its own incident.
+        let (op, p) = sos("Pixel 8", NOW + 2);
+        assert!(matches!(
             r.on_frame("peer-b", op, &p, none, NOW + 2),
-            PeerEmergencyEvent::Rejected("not_raiser")
+            PeerEmergencyEvent::Raised(_)
+        ));
+        assert_eq!(r.active().count(), 2);
+    }
+
+    #[test]
+    fn full_table_makes_room_from_silent_incidents_only() {
+        let mut r = PeerEmergencies::new();
+        for i in 0..MAX_TRACKED {
+            let (op, p) = sos("x", NOW);
+            r.on_frame(&format!("p{i}"), op, &p, none, NOW);
+        }
+        let (op, p) = sos("late", NOW + 1_000);
+        assert_eq!(
+            r.on_frame("new", op, &p, none, NOW + 1_000),
+            PeerEmergencyEvent::Rejected("full")
         );
-        assert!(!r.is_empty());
+        let later = NOW + SILENT_EVICT_MS + 1_000;
+        let (op, p) = sos("late", later);
+        assert!(matches!(
+            r.on_frame("new", op, &p, none, later),
+            PeerEmergencyEvent::Raised(_)
+        ));
     }
 
     #[test]

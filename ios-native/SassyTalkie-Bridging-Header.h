@@ -106,6 +106,9 @@ bool sassytalkie_set_psk(const char* _Nullable key_b64);
 /// QR. The cross-platform pairing entry point.
 uint8_t sassytalkie_import_session_qr(const char* _Nullable qr_json);
 
+/// Re-install a Keychain-saved session on relaunch (MDM tag not re-checked). 0 on failure.
+uint8_t sassytalkie_restore_session_qr(const char* _Nullable qr_json);
+
 /// Host a channel: mint a fresh session QR (the JSON another device scans) and
 /// install its key locally so the host can TX/RX too. Returns the QR JSON to
 /// render (must free with sassytalkie_free_string), or NULL on failure.

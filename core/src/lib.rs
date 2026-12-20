@@ -53,6 +53,7 @@ pub mod bitrate;
 pub mod channels;
 #[cfg(feature = "roadmap")]
 pub mod emergency;
+#[cfg(feature = "roadmap")]
 pub mod peer_emergency;
 #[cfg(feature = "roadmap")]
 pub mod pqc;

@@ -401,12 +401,21 @@ class PttCoordinator(
         return delivered
     }
 
+    /**
+     * Serializes stand-down against the beacon loop's pending activation, so
+     * an I'M OK tapped while a pending SOS is being activated cannot leave
+     * native active and send one more beacon after the stand-down.
+     */
+    private val emergencyLock = Any()
+
     /** Stand down. Broadcasts the clear frame once and stops the beacon loop. */
     fun clearEmergency() {
         emergencyBeaconJob?.cancel()
         emergencyBeaconJob = null
-        pendingEmergency = null
-        val frame = SassyTalkNative.emergencyClear()
+        val frame = synchronized(emergencyLock) {
+            pendingEmergency = null
+            SassyTalkNative.emergencyClear()
+        }
         selfEmergencyActive.value = false
         selfEmergencyDelivered.value = true
         undeliveredEmergencyFrame = null
@@ -429,7 +438,10 @@ class PttCoordinator(
                 delay(1_000L)
                 val pending = pendingEmergency
                 if (pending != null) {
-                    val first = activateNative(pending) ?: continue
+                    val first = synchronized(emergencyLock) {
+                        // Stood down while we waited: do not activate.
+                        if (pendingEmergency !== pending) null else activateNative(pending)
+                    } ?: continue
                     pendingEmergency = null
                     Log.w(TAG, "EMERGENCY: native ready — pending beacon activated")
                     sendEmergencyBeacon(first)

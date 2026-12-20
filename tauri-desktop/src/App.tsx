@@ -158,10 +158,10 @@ export default function App() {
         const s = await invoke<AppStatus>('get_status');
         setStatus(s);
         // A teammate's SOS: alarm once per incident, banner until cleared.
-        const active = new Set((s.peer_emergencies ?? []).map((e) => e.sender));
+        const active = new Set((s.peer_emergencies ?? []).map((e) => e.raised_by));
         for (const e of s.peer_emergencies ?? []) {
-          if (!alertedEmergencies.has(e.sender)) {
-            alertedEmergencies.add(e.sender);
+          if (!alertedEmergencies.has(e.raised_by)) {
+            alertedEmergencies.add(e.raised_by);
             Sounds.error();
             window.setTimeout(() => Sounds.error(), 400);
             window.setTimeout(() => Sounds.error(), 800);
@@ -1018,7 +1018,7 @@ export default function App() {
   return (
     <div className="app">
       {(status?.peer_emergencies ?? []).map((e) => (
-        <div className="emergency-banner" role="alert" key={e.sender}>
+        <div className="emergency-banner" role="alert" key={e.raised_by}>
           <strong>{e.kind === 'mandown' ? 'MAN DOWN' : 'SOS'}: {e.sender}</strong>
           {e.lat != null && e.lon != null && (
             <span> {e.lat.toFixed(5)}, {e.lon.toFixed(5)}</span>

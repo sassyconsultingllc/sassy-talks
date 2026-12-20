@@ -90,9 +90,17 @@ class SassyTalkieViewModel: ObservableObject {
     /// pairing is genuinely cross-platform. Returns the channel (1-8) on success,
     /// 0 on a malformed/expired QR. After success, audio is AES-256-GCM encrypted
     /// both ways and an Android peer on that channel can hear this device.
+    /// Relaunch restore of a session this device already accepted.
     @discardableResult
-    func importSessionQR(_ json: String) -> Int {
-        let ch = json.withCString { Int(sassytalkie_import_session_qr($0)) }
+    func restoreSessionQR(_ json: String) -> Int {
+        importSessionQR(json, restored: true)
+    }
+
+    @discardableResult
+    func importSessionQR(_ json: String, restored: Bool = false) -> Int {
+        let ch = json.withCString {
+            Int(restored ? sassytalkie_restore_session_qr($0) : sassytalkie_import_session_qr($0))
+        }
         if ch > 0 {
             KeychainStore.saveSessionQR(json)
             DispatchQueue.main.async {
@@ -297,7 +305,7 @@ class SassyTalkieViewModel: ObservableObject {
             }
             if ManagedConfig.forceSessionWipe {
                 wipeSession(source: "managed_restriction")
-            } else if let stored = KeychainStore.loadSessionQR(), importSessionQR(stored) > 0 {
+            } else if let stored = KeychainStore.loadSessionQR(), restoreSessionQR(stored) > 0 {
                 print("Restored session from Keychain")
             }
         } else {
@@ -515,13 +523,15 @@ class SassyTalkieViewModel: ObservableObject {
 
 struct PeerEmergencyInfo: Decodable, Identifiable, Equatable {
     let sender: String
+    /// Authenticated sender id: the incident's identity (names can repeat).
+    let raised_by: String
     let kind: String
     let timestamp_ms: UInt64
     let lat: Double?
     let lon: Double?
     let note: String?
     let sealed: Bool
-    var id: String { sender }
+    var id: String { raised_by }
 
     var title: String { kind == "mandown" ? "MAN DOWN: \(sender)" : "SOS: \(sender)" }
 
@@ -546,9 +556,9 @@ extension SassyTalkieViewModel {
         else { return }
         if list != peerEmergencies { peerEmergencies = list }
 
-        let active = Set(list.map { $0.sender })
-        for e in list where !alertedEmergencies.contains(e.sender) {
-            alertedEmergencies.insert(e.sender)
+        let active = Set(list.map { $0.raised_by })
+        for e in list where !alertedEmergencies.contains(e.raised_by) {
+            alertedEmergencies.insert(e.raised_by)
             raiseEmergencyAlert(e)
         }
         for gone in alertedEmergencies.subtracting(active) {
@@ -568,7 +578,7 @@ extension SassyTalkieViewModel {
             content.interruptionLevel = .timeSensitive
         }
         let req = UNNotificationRequest(
-            identifier: "peer-emergency-\(e.sender)", content: content, trigger: nil)
+            identifier: "peer-emergency-\(e.raised_by)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }
 }

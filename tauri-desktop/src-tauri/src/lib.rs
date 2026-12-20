@@ -281,6 +281,10 @@ impl AppState {
         if !sassytalkie_core::enrollment::join_authorized(&room_id, Some(&psk), None, None) {
             return Err("enrollment rejected: room id is not authorization".to_string());
         }
+        crate::transport::control_plane::peer_emergencies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
         self.transport.lock().await.set_session_psk(&psk);
         self.current_channel.store(channel, Ordering::Relaxed);
         self.transport.lock().await.set_channel(channel);
@@ -381,6 +385,11 @@ impl AppState {
     }
     /// Leave the cellular relay session (idempotent).
     pub async fn leave_cellular(&self) {
+        // Incidents belong to the room being left.
+        crate::transport::control_plane::peer_emergencies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
         if let Some(cell) = self.cellular.lock().await.take() {
             cell.stop();
         }

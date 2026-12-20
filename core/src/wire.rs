@@ -231,13 +231,22 @@ pub fn unpack_wire_frame(data: &[u8]) -> Result<(u8, u8, String, String, u64, Ve
 /// [`FRESHNESS_HARD_MAX_MS`] old by our clock are refused outright, which also
 /// covers the first frames after a restart before an offset is learned.
 pub struct AudioFreshness {
-    /// sender -> smallest (now - timestamp) seen, i.e. its freshest offset.
-    offsets: std::collections::HashMap<String, i64>,
+    /// sender -> (smallest (now - timestamp) seen, i.e. its freshest offset;
+    /// receiver time of the last accepted frame).
+    offsets: std::collections::HashMap<String, (i64, u64)>,
     order: std::collections::VecDeque<String>,
 }
 
-/// Catch-up replay (15 s) + relay queueing + jitter.
-pub const FRESHNESS_TOLERANCE_MS: i64 = 45_000;
+/// Longest legitimate lateness: Android buffer mode stamps frames at record
+/// time and sends them after release, so a full 300 s native TX ceiling
+/// arrives up to 300 s "late"; plus 15 s catch-up and relay queueing.
+pub const FRESHNESS_TOLERANCE_MS: i64 = 360_000;
+/// After this much silence from a sender its offset is re-learned, so an NTP
+/// or NITZ clock correction on either phone cannot mute a teammate for good.
+pub const FRESHNESS_RELEARN_GAP_MS: u64 = 60_000;
+/// A re-learn may move the offset later by at most this much, so audio older
+/// than about an hour still cannot be replayed after a pause.
+pub const FRESHNESS_RELEARN_MAX_SHIFT_MS: i64 = 60 * 60 * 1000;
 /// Absolute bound on how old a frame may be by the receiver's clock.
 pub const FRESHNESS_HARD_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 const FRESHNESS_MAX_SENDERS: usize = 256;
@@ -263,12 +272,22 @@ impl AudioFreshness {
             return false;
         }
         match self.offsets.get_mut(sender_id) {
-            Some(best) => {
+            Some((best, last_ms)) => {
                 if offset < *best {
                     *best = offset;
+                    *last_ms = now_ms;
+                    true
+                } else if offset - *best <= FRESHNESS_TOLERANCE_MS {
+                    *last_ms = now_ms;
+                    true
+                } else if now_ms.saturating_sub(*last_ms) >= FRESHNESS_RELEARN_GAP_MS
+                    && offset - *best <= FRESHNESS_RELEARN_MAX_SHIFT_MS
+                {
+                    *best = offset;
+                    *last_ms = now_ms;
                     true
                 } else {
-                    offset - *best <= FRESHNESS_TOLERANCE_MS
+                    false
                 }
             }
             None => {
@@ -277,7 +296,7 @@ impl AudioFreshness {
                         self.offsets.remove(&old);
                     }
                 }
-                self.offsets.insert(sender_id.to_string(), offset);
+                self.offsets.insert(sender_id.to_string(), (offset, now_ms));
                 self.order.push_back(sender_id.to_string());
                 true
             }
@@ -298,10 +317,27 @@ mod freshness_tests {
         let skew = 600_000;
         assert!(f.accept("a", NOW - skew, NOW));
         assert!(f.accept("a", NOW + 20 - skew, NOW + 20));
-        // Catch-up of a frame 10 s old still plays.
+        // Catch-up of a frame 10 s old still plays, and so does a buffer-mode
+        // burst recorded up to 5 minutes before it is sent.
         assert!(f.accept("a", NOW + 1_000 - skew - 10_000, NOW + 1_000));
-        // The same sender's audio from an hour earlier does not.
-        assert!(!f.accept("a", NOW - skew - 3_600_000, NOW + 2_000));
+        assert!(f.accept("a", NOW + 1_500 - skew - 300_000, NOW + 1_500));
+        // The same sender's audio from two hours earlier does not, even
+        // after a pause.
+        assert!(!f.accept("a", NOW - skew - 7_200_000, NOW + 2_000));
+        assert!(!f.accept("a", NOW - skew - 7_200_000, NOW + 200_000));
+    }
+
+    #[test]
+    fn a_clock_correction_does_not_mute_a_sender_for_good() {
+        let mut f = AudioFreshness::new();
+        assert!(f.accept("a", NOW, NOW));
+        // The sender's clock is corrected 10 minutes backwards mid-stream.
+        let t = NOW + 1_000;
+        assert!(!f.accept("a", t - 600_000, t));
+        // After a minute of silence its new offset is learned.
+        let t = NOW + 70_000;
+        assert!(f.accept("a", t - 600_000, t));
+        assert!(f.accept("a", t + 20 - 600_000, t + 20));
     }
 
     #[test]

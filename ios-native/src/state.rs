@@ -416,6 +416,18 @@ impl StateMachine {
     /// genuinely cross-platform. Returns the channel (1-8) on success, None on a
     /// malformed/expired QR.
     pub fn import_session_qr(&self, qr_json: &str) -> Option<u8> {
+        self.import_session_qr_inner(qr_json, false)
+    }
+
+    /// Re-install a session this device already accepted (Keychain restore on
+    /// relaunch). The MDM enrollment tag is not re-checked: the session passed
+    /// it when first imported or was generated here, and the Keychain item is
+    /// device-local. Matches Android's `isPersistedSessionJson` exemption.
+    pub fn restore_session_qr(&self, qr_json: &str) -> Option<u8> {
+        self.import_session_qr_inner(qr_json, true)
+    }
+
+    fn import_session_qr_inner(&self, qr_json: &str, restored: bool) -> Option<u8> {
         // A transient manager runs the canonical validation; we then pull the raw
         // PSK back out so the hybrid-PQC handshake can still mix it in later.
         let mut mgr = crate::session::SessionManager::new(&self.device_name);
@@ -429,11 +441,13 @@ impl StateMachine {
         let presented_tag = serde_json::from_str::<serde_json::Value>(qr_json)
             .ok()
             .and_then(|v| v.get("enroll").and_then(|t| t.as_str()).map(str::to_owned));
-        if !sassytalkie_core::enrollment::enrollment_tag_acceptable(
-            required.as_deref(),
-            &room,
-            presented_tag.as_deref(),
-        ) || !sassytalkie_core::enrollment::join_authorized(&room, Some(&psk[..]), None, None)
+        if !(restored
+            || sassytalkie_core::enrollment::enrollment_tag_acceptable(
+                required.as_deref(),
+                &room,
+                presented_tag.as_deref(),
+            ))
+            || !sassytalkie_core::enrollment::join_authorized(&room, Some(&psk[..]), None, None)
         {
             warn!("Enrollment rejected: room id is not authorization");
             return None;
@@ -1661,6 +1675,17 @@ mod tests {
         assert!(sm.peer_emergencies_json().contains("\"alice\""));
         sm.process_relay_frame(&peer.seal(&clear, now).unwrap());
         assert_eq!(sm.peer_emergencies_json(), "[]");
+    }
+
+    #[test]
+    fn mdm_token_blocks_untagged_qr_but_not_a_keychain_restore() {
+        let host = StateMachine::with_identity("11111111-0D3B-4C7A-9E21-ABCDEF012345", "Host")
+            .expect("host");
+        let qr = host.generate_session_qr(1, 24, "Team").expect("qr");
+        let sm = paired();
+        sm.set_enrollment_token(Some("fleet-token-123".into()));
+        assert_eq!(sm.import_session_qr(&qr), None);
+        assert_eq!(sm.restore_session_qr(&qr), Some(1));
     }
 
     #[test]

@@ -219,6 +219,23 @@ pub unsafe extern "C" fn sassytalkie_import_session_qr(qr_json: *const c_char) -
     0
 }
 
+/// Re-install a session saved in the Keychain on this device (relaunch). Same
+/// as `sassytalkie_import_session_qr` except the MDM enrollment tag is not
+/// re-checked. Never call it for a scanned or linked QR.
+#[no_mangle]
+pub unsafe extern "C" fn sassytalkie_restore_session_qr(qr_json: *const c_char) -> u8 {
+    let json = match ffi::helpers::c_string_to_rust(qr_json) {
+        Some(s) if !s.is_empty() => s,
+        _ => return 0,
+    };
+    if let Ok(g) = app_state().lock() {
+        if let Some(s) = g.as_ref() {
+            return s.restore_session_qr(&json).unwrap_or(0);
+        }
+    }
+    0
+}
+
 /// Decrypt a session-invite share blob (the bytes from `GET /share/<id>`) using
 /// the url-safe-base64 key from the invite link's `#fragment`, via the SHARED
 /// core. Returns the decrypted session-QR JSON (free with
