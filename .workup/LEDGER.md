@@ -38,6 +38,25 @@ fixed or decided.
 | Relay push | Wake registrations kept on provider config errors | b16676d |
 | Store (site repo) | Paid buyers no longer stranded; app products never get an unusable website key | PR #26 |
 
+## RESWEEP
+
+| Pass | Method | Result |
+|---|---|---|
+| 1 | Independent review of the whole branch diff | 2 high, 3 medium, 6 low; all fixed (c76c246, store CAS in PR #26) |
+| 2 | End-to-end trace of one SOS and one voice frame across Android, iOS, desktop and relay | 1 high, 4 medium fixed (83ce9c1); 2 low noted |
+| 3 | Adversarial verification of passes 1-2 | 2 regressions from pass 2 reverted, replay chaining closed (bec2b33) |
+| 4 | Scenario walk-through (clock skew, replay, re-raise, buffer mode, duplicate names) | 1 medium fixed (6c24136) |
+| 5 | Side effects of pass 4 plus spot-check of riskiest hunks | 1 medium regression fixed (22e15df) |
+| 6 | Scenario walk-through of the clear high-water mark | dry on correctness; 2 cosmetic fixed (3330cfd) |
+| 7 | CI on head (Kotlin, Swift, Rust, worker, desktop builds and tests) | see PR checks |
+
+Accepted residuals (documented, not fixed here): a malicious room member can
+impersonate another member's sender id because control envelopes use the
+shared room key (fix: per-device signing keys, tracked with relay room
+auth); the audio freshness floor does not relax after more than an hour of
+cumulative clock change on one sender; the first audio after a receiver
+restart has only the 24 h bound.
+
 ## SHIP
 
 | Step | State | Evidence |
