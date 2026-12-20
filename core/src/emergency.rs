@@ -438,7 +438,10 @@ impl EmergencyState {
             return None;
         }
         active.last_beacon_ms = now_ms;
-        active.signal.timestamp_ms = now_ms;
+        // Never stamp backwards: receivers keep the highest beacon stamp and
+        // refuse a stand-down older than it, so a clock stepped back mid-SOS
+        // (NITZ/NTP) must not leave the clear looking stale.
+        active.signal.timestamp_ms = active.signal.timestamp_ms.max(now_ms);
         Some(active.signal.encode())
     }
 
@@ -457,8 +460,9 @@ impl EmergencyState {
     /// ([`OP_EMERGENCY_CLEAR`]) to broadcast once, or `None` if nothing was
     /// active.
     pub fn clear(&mut self, now_ms: u64) -> Option<Vec<u8>> {
-        if self.active.take().is_some() {
-            Some(EmergencyClear::new(self.sender_id.clone(), now_ms).encode())
+        if let Some(active) = self.active.take() {
+            let stamp = now_ms.max(active.signal.timestamp_ms);
+            Some(EmergencyClear::new(self.sender_id.clone(), stamp).encode())
         } else {
             None
         }
@@ -1023,5 +1027,17 @@ mod tests {
         // Re-arm and it works again.
         d.set_armed(true);
         assert_eq!(d.update(0, false, 89.0), ManDownPhase::Settling);
+    }
+
+    #[test]
+    fn clock_stepped_back_mid_sos_still_clears() {
+        let mut st = EmergencyState::new("a");
+        st.activate(1_000_000);
+        let _ = st.tick(1_010_000);
+        // Clock corrected 10 minutes backwards, then I'M OK.
+        let frame = st.clear(1_010_000 - 600_000).unwrap();
+        let tlv = protocol::parse_tlv(&frame).unwrap();
+        let clear = EmergencyClear::decode(tlv.payload).unwrap();
+        assert!(clear.timestamp_ms >= 1_010_000);
     }
 }
