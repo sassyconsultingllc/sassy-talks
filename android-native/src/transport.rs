@@ -716,6 +716,14 @@ mod tests {
     }
 
     #[test]
+    fn wifi_direct_drop_keeps_bluetooth_audio_path_live() {
+        let mut tm = TransportManager::new("test").unwrap();
+        tm.on_bluetooth_connected();
+        tm.on_wifi_direct_disconnected();
+        assert!(tm.has_live_audio_path());
+    }
+
+    #[test]
     fn relay_takes_preferred_slot_even_when_wifi_was_active() {
         let mut tm = TransportManager::new("test").unwrap();
         tm.preferred = ActiveTransport::Wifi;

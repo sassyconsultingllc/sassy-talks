@@ -233,12 +233,24 @@ impl StateMachine {
     /// Called by Kotlin JNI when WiFi Direct group is dissolved.
     pub fn on_wifi_direct_disconnected(&self) {
         info!("StateMachine: WiFi Direct group dissolved");
-        self.stop_audio_threads();
 
-        {
+        // Same rule as on_cellular_disconnected: only the WiFi socket goes
+        // down here. A P2P group drop used to stop the shared audio threads
+        // unconditionally, silencing a healthy relay or Bluetooth session
+        // until a manual reconnect (NATIVE-014). The transport lock is
+        // released before stop_audio_threads because those threads take it.
+        let audio_still_live = {
             let mut transport = self.transport.lock_or_recover();
             transport.on_wifi_direct_disconnected();
+            transport.has_live_audio_path()
+        };
+
+        if audio_still_live {
+            info!("StateMachine: WiFi Direct down but another path is live — audio pipeline kept running");
+            return;
         }
+
+        self.stop_audio_threads();
 
         let current = *self.state.lock_or_recover();
         if current == AppState::Connected
