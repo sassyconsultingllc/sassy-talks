@@ -25,19 +25,18 @@
 //!   - `crypto`          — AES-256-GCM session encryption + X25519 key
 //!                         exchange. Pure Rust, no platform hooks.
 
-pub mod protocol;
 pub mod audio_cache;
-pub mod cohort_history;
-pub mod crypto;
-pub mod session;
-pub mod control_auth;
-pub mod hybrid_rekey;
-pub mod tls_pins;
-pub mod enrollment;
 pub mod audit;
+pub mod cohort_history;
+pub mod control_auth;
+pub mod crypto;
+pub mod enrollment;
+pub mod hybrid_rekey;
+pub mod protocol;
+pub mod session;
+pub mod tls_pins;
 // `bitrate` — receiver-side Opus bitrate guard.
 pub mod bitrate;
-
 
 // ── 2026–2027 roadmap modules (pure logic, cross-platform) ─────────────────
 //   - `pqc`        — hybrid X25519 + ML-KEM-768 post-quantum key agreement,
@@ -51,11 +50,12 @@ pub mod bitrate;
 // default shrinks the default build + audit surface; build/test them with
 // `cargo build --features roadmap`.
 #[cfg(feature = "roadmap")]
-pub mod pqc;
-#[cfg(feature = "roadmap")]
 pub mod channels;
 #[cfg(feature = "roadmap")]
 pub mod emergency;
+pub mod peer_emergency;
+#[cfg(feature = "roadmap")]
+pub mod pqc;
 // `sealed` — metadata-resistant blinded room/peer handles so the relay sees
 // only rotating opaque tokens it cannot correlate to identity or across epochs.
 pub mod sealed;

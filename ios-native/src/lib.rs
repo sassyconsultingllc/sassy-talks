@@ -710,6 +710,22 @@ pub unsafe extern "C" fn sassytalkie_take_ptt_reject() -> *mut c_char {
     std::ptr::null_mut()
 }
 
+/// JSON array of active peer SOS / man-down incidents: objects with
+/// `sender`, `raised_by`, `kind`, `timestamp_ms`, `lat`, `lon`, `note`,
+/// `sealed`, `last_beacon_ms`. Free with `sassytalkie_free_string`. NULL when
+/// not initialized.
+#[no_mangle]
+pub unsafe extern "C" fn sassytalkie_peer_emergencies_json() -> *mut c_char {
+    if let Ok(g) = app_state().lock() {
+        if let Some(s) = g.as_ref() {
+            return CString::new(s.peer_emergencies_json())
+                .map(|c| c.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    }
+    std::ptr::null_mut()
+}
+
 /// Seal session-QR JSON into a share blob. Returns JSON
 /// `{"blob_b64":"<standard>","key_b64url":"<url-safe>"}` (free with
 /// `sassytalkie_free_string`), or NULL. The key belongs in the invite fragment.

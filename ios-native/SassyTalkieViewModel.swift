@@ -11,6 +11,8 @@
 import Foundation
 import SwiftUI
 import Combine
+import UserNotifications
+import UIKit
 
 /// View model for SassyTalkie app
 class SassyTalkieViewModel: ObservableObject {
@@ -35,6 +37,10 @@ class SassyTalkieViewModel: ObservableObject {
     @Published var showingPaywall: Bool = false
     @Published var pttRejectText: String? = nil
     @Published var trialWarning: String? = nil
+    /// Active peer SOS / man-down incidents from Rust (DESKTOP-IOS-043).
+    @Published var peerEmergencies: [PeerEmergencyInfo] = []
+    /// Senders already alerted for, so a 5 s beacon does not re-notify.
+    private var alertedEmergencies = Set<String>()
 
     /// Until when a transient message (pairing result, invite error, wake)
     /// owns the status line. The 100 ms state poll used to overwrite every
@@ -437,6 +443,7 @@ class SassyTalkieViewModel: ObservableObject {
     /// Runs on the main thread (timer). Reads state and applies it in the same
     /// turn: the old async hop could apply a pre-press snapshot after a press.
     private func updateState() {
+        pollPeerEmergencies()
         let state = sassytalkie_get_state()
         isPaired = sassytalkie_is_paired()
         if TrialStore.shouldWarn(entitled: isEntitled) {
@@ -503,3 +510,66 @@ class SassyTalkieViewModel: ObservableObject {
         }
     }
 }
+
+// MARK: - Peer emergencies
+
+struct PeerEmergencyInfo: Decodable, Identifiable, Equatable {
+    let sender: String
+    let kind: String
+    let timestamp_ms: UInt64
+    let lat: Double?
+    let lon: Double?
+    let note: String?
+    let sealed: Bool
+    var id: String { sender }
+
+    var title: String { kind == "mandown" ? "MAN DOWN: \(sender)" : "SOS: \(sender)" }
+
+    var detail: String {
+        var parts: [String] = []
+        if let lat = lat, let lon = lon {
+            parts.append(String(format: "%.5f, %.5f", lat, lon))
+        }
+        if let note = note, !note.isEmpty { parts.append(note) }
+        if !sealed { parts.append("sender not verified") }
+        return parts.joined(separator: " - ")
+    }
+}
+
+extension SassyTalkieViewModel {
+    /// Called from the state timer on the main thread.
+    func pollPeerEmergencies() {
+        guard let c = sassytalkie_peer_emergencies_json() else { return }
+        defer { sassytalkie_free_string(c) }
+        guard let data = String(cString: c).data(using: .utf8),
+              let list = try? JSONDecoder().decode([PeerEmergencyInfo].self, from: data)
+        else { return }
+        if list != peerEmergencies { peerEmergencies = list }
+
+        let active = Set(list.map { $0.sender })
+        for e in list where !alertedEmergencies.contains(e.sender) {
+            alertedEmergencies.insert(e.sender)
+            raiseEmergencyAlert(e)
+        }
+        for gone in alertedEmergencies.subtracting(active) {
+            alertedEmergencies.remove(gone)
+            UNUserNotificationCenter.current().removeDeliveredNotifications(
+                withIdentifiers: ["peer-emergency-\(gone)"])
+        }
+    }
+
+    private func raiseEmergencyAlert(_ e: PeerEmergencyInfo) {
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        let content = UNMutableNotificationContent()
+        content.title = e.title
+        content.body = e.detail.isEmpty ? "A teammate needs help. Open SassyTalk." : e.detail
+        content.sound = .default
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
+        let req = UNNotificationRequest(
+            identifier: "peer-emergency-\(e.sender)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+}
+

@@ -199,6 +199,9 @@ bool sassytalkie_peer_speaking(void);
 /// One-shot PTT rejection reason (must free with sassytalkie_free_string), or NULL.
 char* _Nullable sassytalkie_take_ptt_reject(void);
 
+/// JSON array of active peer SOS / man-down incidents. Free with sassytalkie_free_string.
+char* _Nullable sassytalkie_peer_emergencies_json(void);
+
 /// Seal session-QR JSON for POST /share. Returns JSON
 /// {"blob_b64":"...","key_b64url":"..."} (free with sassytalkie_free_string), or NULL.
 char* _Nullable sassytalkie_encrypt_share_blob(const char* _Nullable json);

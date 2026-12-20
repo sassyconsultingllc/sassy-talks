@@ -155,6 +155,9 @@ pub struct StateMachine {
     /// changes, so every codec `set_psk` builds must continue the same counter.
     control_state: Arc<sassytalkie_core::control_auth::ControlAuthState>,
     audit: Arc<Mutex<sassytalkie_core::audit::AuditChain>>,
+    /// Active peer SOS / man-down incidents (DESKTOP-IOS-043). Swift polls
+    /// `sassytalkie_peer_emergencies_json` and alerts on new entries.
+    peer_emergencies: Arc<Mutex<sassytalkie_core::peer_emergency::PeerEmergencies>>,
     enrollment_token: Arc<Mutex<Option<String>>>,
 
     // ── Relay (Cloudflare WebSocket) ──
@@ -225,6 +228,9 @@ impl StateMachine {
             control: Arc::new(Mutex::new(None)),
             control_state: sassytalkie_core::control_auth::ControlAuthState::new(),
             audit: Arc::new(Mutex::new(sassytalkie_core::audit::AuditChain::default())),
+            peer_emergencies: Arc::new(Mutex::new(
+                sassytalkie_core::peer_emergency::PeerEmergencies::new(),
+            )),
             enrollment_token: Arc::new(Mutex::new(None)),
             room_id: Arc::new(Mutex::new(None)),
             session_epoch: {
@@ -708,10 +714,19 @@ impl StateMachine {
                 self.on_remote_ptt_stop(&verified.sender_id, decoded.payload, now);
             }
             OP_EMERGENCY | OP_MANDOWN | OP_EMERGENCY_CLEAR => {
-                self.audit
-                    .lock()
-                    .unwrap()
-                    .append(now, "emergency_control", "authenticated");
+                let raised = apply_peer_emergency(
+                    &verified,
+                    now,
+                    &self.peer_emergencies,
+                    &self.transport,
+                    &self.audit,
+                );
+                if raised
+                    && self.is_transmitting.load(Ordering::SeqCst)
+                    && !self.floor.self_emergency()
+                {
+                    self.yield_local_tx("peer emergency");
+                }
             }
             _ => {}
         }
@@ -960,7 +975,21 @@ impl StateMachine {
         if self.floor.peer_speaking(now) || self.floor.is_held(now) {
             return AppState::Receiving;
         }
-        *self.state.lock().unwrap()
+        // TX can end without a release: the 60 s ceiling and a preemption
+        // both clear is_transmitting from another thread. The stored state
+        // must not keep reporting Transmitting after that, or Swift's
+        // auto-release never fires and the mic tap stays on
+        // (DESKTOP-IOS-044). is_transmitting is the source of truth.
+        let mut state = self.state.lock().unwrap();
+        if *state == AppState::Transmitting {
+            *state = AppState::Connected;
+        }
+        *state
+    }
+
+    /// JSON array of active peer emergencies (see `PeerEmergency`).
+    pub fn peer_emergencies_json(&self) -> String {
+        self.peer_emergencies.lock().unwrap().to_json()
     }
 
     /// PTT press - start transmission. Refuses when unpaired or the floor is
@@ -1012,6 +1041,13 @@ impl StateMachine {
     /// PTT release - stop transmission and emit `OP_PTT_STOP_V2`.
     pub fn on_ptt_release(&mut self) -> Result<(), StateError> {
         if !self.is_transmitting.load(Ordering::SeqCst) {
+            // TX already ended (ceiling or preemption). Still release the
+            // mic and clear a stale Transmitting state.
+            let _ = self.audio.lock().unwrap().stop_recording();
+            let mut state = self.state.lock().unwrap();
+            if *state == AppState::Transmitting {
+                *state = AppState::Connected;
+            }
             return Ok(());
         }
 
@@ -1148,6 +1184,7 @@ impl StateMachine {
         let session_epoch = self.session_epoch;
         let local_peer = self.sender_id.clone();
         let tx_seq = Arc::clone(&self.tx_seq);
+        let peer_emergencies = Arc::clone(&self.peer_emergencies);
 
         thread::spawn(move || {
             info!("RX thread started");
@@ -1206,6 +1243,29 @@ impl StateMachine {
                         continue;
                     }
                     sassytalkie_core::control_auth::InboundControl::Verified(verified) => {
+                        if is_emergency_control(&verified)
+                            && apply_peer_emergency(
+                                &verified,
+                                now,
+                                &peer_emergencies,
+                                &transport,
+                                &audit,
+                            )
+                            && is_transmitting.load(Ordering::SeqCst)
+                            && !floor.self_emergency()
+                        {
+                            should_stop_tx.store(true, Ordering::SeqCst);
+                            is_transmitting.store(false, Ordering::SeqCst);
+                            tx_started_ms.store(0, Ordering::SeqCst);
+                            let _ = audio.lock().unwrap().stop_recording();
+                            floor.set_reject_reason(REJECT_PREEMPTED);
+                            send_ptt_stop(
+                                &control,
+                                &transport,
+                                session_epoch,
+                                tx_seq.load(Ordering::SeqCst),
+                            );
+                        }
                         lan_handle_ptt_control(
                             &verified,
                             now,
@@ -1297,6 +1357,7 @@ impl StateMachine {
     /// Disconnect
     pub fn disconnect(&mut self) -> Result<(), StateError> {
         info!("Disconnecting...");
+        self.peer_emergencies.lock().unwrap().clear_all();
         self.should_stop_rx.store(true, Ordering::SeqCst);
         self.audio
             .lock()
@@ -1333,6 +1394,44 @@ impl StateMachine {
         self.transport.lock().unwrap().stop();
         Ok(())
     }
+}
+
+fn is_emergency_control(verified: &sassytalkie_core::control_auth::VerifiedControl) -> bool {
+    use sassytalkie_core::protocol::{OP_EMERGENCY, OP_EMERGENCY_CLEAR, OP_MANDOWN};
+    sassytalkie_core::control_auth::decode_control_frame(&verified.inner_frame)
+        .is_some_and(|d| matches!(d.opcode, OP_EMERGENCY | OP_MANDOWN | OP_EMERGENCY_CLEAR))
+}
+
+/// Record an authenticated peer SOS / man-down / clear (relay and LAN).
+/// Returns true for a NEW incident, so the caller can preempt local TX once.
+fn apply_peer_emergency(
+    verified: &sassytalkie_core::control_auth::VerifiedControl,
+    now: u64,
+    emergencies: &Mutex<sassytalkie_core::peer_emergency::PeerEmergencies>,
+    transport: &Arc<Mutex<TransportManager>>,
+    audit: &Mutex<sassytalkie_core::audit::AuditChain>,
+) -> bool {
+    use sassytalkie_core::peer_emergency::PeerEmergencyEvent;
+    let Some(decoded) = sassytalkie_core::control_auth::decode_control_frame(&verified.inner_frame)
+    else {
+        return false;
+    };
+    let event = emergencies.lock().unwrap().on_frame(
+        &verified.sender_id,
+        decoded.opcode,
+        decoded.payload,
+        |p| transport.lock().unwrap().open_sealed(p),
+        now,
+    );
+    let (kind, detail, raised) = match &event {
+        PeerEmergencyEvent::Raised(e) => ("peer_raised", format!("kind={}", e.kind), true),
+        PeerEmergencyEvent::Refreshed => return false,
+        PeerEmergencyEvent::Cleared { .. } => ("peer_cleared", String::new(), false),
+        PeerEmergencyEvent::Rejected(why) => ("peer_rejected", format!("reason={why}"), false),
+    };
+    warn!("Emergency control: {kind} {detail}");
+    audit.lock().unwrap().append(now, kind, &detail);
+    raised
 }
 
 /// Seal and send `OP_PTT_STOP_V2` on both LAN and relay. Shared by release,
@@ -1503,6 +1602,42 @@ mod tests {
             .open(&sm.relay_heartbeat_frame(), now)
             .expect("first heartbeat after the reinstall must not look like a replay");
         assert!(after.sequence > last);
+    }
+
+    #[test]
+    fn tx_ended_by_ceiling_or_preemption_does_not_stick_in_transmitting() {
+        let mut sm = paired();
+        // Simulate a TX that the ceiling/preemption path ended: the stored
+        // state still says Transmitting, is_transmitting is already false.
+        *sm.state.lock().unwrap() = AppState::Transmitting;
+        sm.is_transmitting.store(false, Ordering::SeqCst);
+        assert_ne!(sm.current_state(), AppState::Transmitting);
+
+        *sm.state.lock().unwrap() = AppState::Transmitting;
+        sm.on_ptt_release().unwrap();
+        assert_eq!(*sm.state.lock().unwrap(), AppState::Connected);
+    }
+
+    #[test]
+    fn relay_sos_is_surfaced_and_cleared_only_by_its_raiser() {
+        use sassytalkie_core::emergency::{EmergencyClear, EmergencyKind, EmergencySignal};
+        let sm = paired();
+        let now = sassytalkie_core::wire::now_ms();
+        let peer =
+            sassytalkie_core::control_auth::ControlAuthCodec::new(KEY, "unpaired", "peer-a", 77)
+                .unwrap();
+        let other =
+            sassytalkie_core::control_auth::ControlAuthCodec::new(KEY, "unpaired", "peer-b", 78)
+                .unwrap();
+        let sos = EmergencySignal::new("alice", EmergencyKind::Sos, now, None, None).encode();
+        sm.process_relay_frame(&peer.seal(&sos, now).unwrap());
+        assert!(sm.peer_emergencies_json().contains("\"alice\""));
+
+        let clear = EmergencyClear::new("alice", now + 1).encode();
+        sm.process_relay_frame(&other.seal(&clear, now).unwrap());
+        assert!(sm.peer_emergencies_json().contains("\"alice\""));
+        sm.process_relay_frame(&peer.seal(&clear, now).unwrap());
+        assert_eq!(sm.peer_emergencies_json(), "[]");
     }
 
     #[test]
