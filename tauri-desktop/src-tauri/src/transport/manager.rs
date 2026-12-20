@@ -614,64 +614,13 @@ impl TransportManager {
 
                                     peers.write().unwrap().insert(packet.device_id, peer);
                                 }
-                                PacketType::Audio { channel, data } => {
-                                    // Decrypt if encryption is enabled
-                                    let encryption_enabled = config.read().unwrap().encryption_enabled;
-
-                                    let decrypted_data = if encryption_enabled {
-                                        if let Some(engine) = crypto_engines.read().unwrap().get(&packet.device_id) {
-                                            if engine.is_ready() && data.len() > 28 {
-                                                // Extract nonce and auth tag
-                                                let nonce: [u8; 12] = data[..12].try_into().unwrap_or([0u8; 12]);
-                                                let tag: [u8; 16] = data[12..28].try_into().unwrap_or([0u8; 16]);
-                                                let ciphertext = &data[28..];
-
-                                                match engine.decrypt(ciphertext, &nonce, &tag) {
-                                                    Ok(decrypted) => decrypted,
-                                                    Err(e) => {
-                                                        warn!("Decryption failed from {:08X}: {:?}", packet.device_id, e);
-                                                        continue;
-                                                    }
-                                                }
-                                            } else {
-                                                // No key exchange yet, skip encrypted packet
-                                                debug!("Skipping encrypted packet - no key for {:08X}", packet.device_id);
-                                                continue;
-                                            }
-                                        } else {
-                                            debug!("No crypto engine for peer {:08X}", packet.device_id);
-                                            continue;
-                                        }
-                                    } else {
-                                        data.clone()
-                                    };
-
-                                    // Forward audio to audio channel (legacy
-                                    // per-peer path — no wire timestamp).
-                                    let _ = audio_tx.try_send(AudioFrame {
-                                        sender: format!("legacy-{:08X}", packet.device_id),
-                                        timestamp: 0,
-                                        opus: decrypted_data,
-                                    });
-                                }
-                                PacketType::EncryptedAudio { channel, nonce, auth_tag, data } => {
-                                    // Already-structured encrypted audio
-                                    if let Some(engine) = crypto_engines.read().unwrap().get(&packet.device_id) {
-                                        if engine.is_ready() {
-                                            match engine.decrypt(&data, &nonce, &auth_tag) {
-                                                Ok(decrypted) => {
-                                                    let _ = audio_tx.try_send(AudioFrame {
-                                                        sender: format!("legacy-{:08X}", packet.device_id),
-                                                        timestamp: 0,
-                                                        opus: decrypted,
-                                                    });
-                                                }
-                                                Err(e) => {
-                                                    warn!("Decryption failed: {:?}", e);
-                                                }
-                                            }
-                                        }
-                                    }
+                                PacketType::Audio { .. } | PacketType::EncryptedAudio { .. } => {
+                                    // Legacy per-peer / plaintext audio plane is
+                                    // disabled: its keys were never authenticated
+                                    // and it bypassed floor control. Only frames
+                                    // sealed under the QR group key (handled above)
+                                    // are played.
+                                    debug!("Dropping legacy audio packet from {:08X}", packet.device_id);
                                 }
                                 PacketType::KeepAlive => {
                                     // Update last seen
@@ -804,99 +753,15 @@ impl TransportManager {
             return Ok(());
         }
 
-        let encryption_enabled = self.config.read().unwrap().encryption_enabled;
-
-        if !encryption_enabled {
-            // Plaintext mode keeps the single multicast send.
-            let packet = Packet::audio(self.device_id, channel, audio_data.to_vec());
-            let data = packet
-                .serialize()
-                .map_err(TransportError::SerializationError)?;
-            self.socket
-                .send_to(&data, &self.multicast_addr.into())
-                .map_err(TransportError::IoError)?;
-            return Ok(());
-        }
-
-        // Per-peer unicast (fixes CRITICAL-3): each peer derived a DIFFERENT
-        // pairwise session key, so a single multicast packet encrypted under one
-        // peer's key was undecryptable by everyone else. We now encrypt one copy
-        // per ready peer with THAT peer's engine + a unique counter nonce and
-        // unicast it to the peer's address. Side benefit: a compromised peer's
-        // key no longer exposes the whole room's audio.
-        let engines = self.crypto_engines.read().unwrap();
-        let peers = self.peers.read().unwrap();
-
-        let mut sent_any = false;
-        let mut last_err: Option<TransportError> = None;
-        let mut had_ready_peer = false;
-
-        for (peer_id, engine) in engines.iter() {
-            if !engine.is_ready() {
-                continue;
-            }
-            // Need the peer's address to unicast. An engine without a known
-            // address (key exchanged but no discovery address yet) is skipped.
-            let addr = match peers.get(peer_id) {
-                Some(p) => p.address,
-                None => continue,
-            };
-            had_ready_peer = true;
-
-            // Unique (key, nonce) per frame for THIS engine — never random-reuse.
-            let nonce = match engine.next_nonce() {
-                Ok(n) => n,
-                Err(_) => {
-                    last_err = Some(TransportError::EncryptionError(
-                        "nonce counter exhausted for peer".into(),
-                    ));
-                    continue;
-                }
-            };
-            let (ciphertext, auth_tag) = match engine.encrypt(audio_data, &nonce) {
-                Ok(v) => v,
-                Err(_) => {
-                    last_err = Some(TransportError::EncryptionError("encrypt failed".into()));
-                    continue;
-                }
-            };
-
-            // Pack: nonce (12) + auth_tag (16) + ciphertext
-            let mut payload = Vec::with_capacity(28 + ciphertext.len());
-            payload.extend_from_slice(&nonce);
-            payload.extend_from_slice(&auth_tag);
-            payload.extend_from_slice(&ciphertext);
-
-            let packet = Packet::audio(self.device_id, channel, payload);
-            let data = match packet.serialize() {
-                Ok(d) => d,
-                Err(e) => {
-                    last_err = Some(TransportError::SerializationError(e));
-                    continue;
-                }
-            };
-
-            match self.socket.send_to(&data, &addr.into()) {
-                Ok(_) => sent_any = true,
-                Err(e) => last_err = Some(TransportError::IoError(e)),
-            }
-        }
-
-        if sent_any {
-            Ok(())
-        } else if !had_ready_peer {
-            // Encryption is ENABLED but no peer has a completed key exchange yet.
-            // Do NOT fall back to plaintext — drop the frame and signal the caller.
-            warn!("send_audio: encryption enabled but no ready peer — refusing plaintext fallback");
-            Err(TransportError::EncryptionError(
-                "no completed key exchange yet — not sending plaintext".into(),
-            ))
-        } else {
-            // Had ready peers but every send/encrypt failed — surface the last error.
-            Err(last_err.unwrap_or_else(|| {
-                TransportError::EncryptionError("encrypted send failed for all peers".into())
-            }))
-        }
+        // No group session: refuse. The legacy per-peer path did unauthenticated
+        // X25519 against whatever key a LAN host advertised (any host on the
+        // Wi-Fi received the audio), and the plaintext branch multicast raw
+        // Opus. Audio leaves this device only under the QR session PSK, the
+        // same rule Android and iOS enforce.
+        warn!("send_audio: no QR session key installed — refusing to transmit");
+        Err(TransportError::EncryptionError(
+            "join or create a session (QR) before transmitting on the LAN".into(),
+        ))
     }
 
     /// Get received audio receiver

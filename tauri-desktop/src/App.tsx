@@ -69,7 +69,6 @@ export default function App() {
 
   // Network settings state
   const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
-  const [encryptionEnabled, setEncryptionEnabled] = useState(true);
   const [randomPortEnabled, setRandomPortEnabled] = useState(true);
 
   // Cellular relay (internet transport) state
@@ -134,7 +133,6 @@ export default function App() {
         try {
           const netInfo = await invoke<NetworkInfo>('get_network_info');
           setNetworkInfo(netInfo);
-          setEncryptionEnabled(netInfo.encryption_enabled);
           setRandomPortEnabled(netInfo.use_random_port);
         } catch (e) {
           console.warn('Failed to get network info:', e);
@@ -395,19 +393,6 @@ export default function App() {
   // ==========================================================================
   // Network Settings Handlers
   // ==========================================================================
-
-  const handleEncryptionChange = async (enabled: boolean) => {
-    setEncryptionEnabled(enabled);
-    try {
-      await invoke('set_encryption_enabled', { enabled });
-      // Refresh network info
-      const netInfo = await invoke<NetworkInfo>('get_network_info');
-      setNetworkInfo(netInfo);
-    } catch (e) {
-      console.error('Failed to set encryption:', e);
-      setError(`Failed to set encryption: ${e}`);
-    }
-  };
 
   const handleRandomPortChange = async (enabled: boolean) => {
     setRandomPortEnabled(enabled);
@@ -919,10 +904,7 @@ export default function App() {
           <h3>Security</h3>
           <div className="setting-row">
             <span className="setting-label">End-to-End Encryption</span>
-            <label className="toggle">
-              <input type="checkbox" checked={encryptionEnabled} onChange={(e) => handleEncryptionChange(e.target.checked)} />
-              <span className="toggle-slider"></span>
-            </label>
+            <span className="setting-value secure">Always on</span>
           </div>
           <div className="setting-row">
             <span className="setting-label">Encryption Status</span>
