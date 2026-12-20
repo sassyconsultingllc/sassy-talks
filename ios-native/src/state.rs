@@ -414,12 +414,18 @@ impl StateMachine {
         let psk = mgr.get_psk_for_channel(channel)?;
         let room = mgr.get_session_id(channel)?;
         let required = self.enrollment_token.lock().unwrap().clone();
-        if !sassytalkie_core::enrollment::join_authorized(
+        // With an MDM token configured the QR must carry the enrollment tag a
+        // device holding that token adds (see generate_session_qr). The old
+        // check compared the required token with itself and always passed.
+        let presented_tag = serde_json::from_str::<serde_json::Value>(qr_json)
+            .ok()
+            .and_then(|v| v.get("enroll").and_then(|t| t.as_str()).map(str::to_owned));
+        if !sassytalkie_core::enrollment::enrollment_tag_acceptable(
+            required.as_deref(),
             &room,
-            Some(&psk[..]),
-            required.as_deref(),
-            required.as_deref(),
-        ) {
+            presented_tag.as_deref(),
+        ) || !sassytalkie_core::enrollment::join_authorized(&room, Some(&psk[..]), None, None)
+        {
             warn!("Enrollment rejected: room id is not authorization");
             return None;
         }
@@ -604,9 +610,27 @@ impl StateMachine {
         group_name: &str,
     ) -> Option<String> {
         let mut mgr = crate::session::SessionManager::new(&self.device_name);
-        let json = mgr
+        let mut json = mgr
             .generate_session_qr(channel, duration_hours, group_name)
             .ok()?;
+        // Managed device: stamp the enrollment tag so fleet peers accept it.
+        let token = self.enrollment_token.lock().unwrap().clone();
+        if let Some(token) = token.filter(|t| !t.trim().is_empty()) {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&json) {
+                let room = v
+                    .get("session_id")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let (Some(tag), Some(obj)) = (
+                    sassytalkie_core::enrollment::enrollment_tag(&token, &room),
+                    v.as_object_mut(),
+                ) {
+                    obj.insert("enroll".into(), serde_json::Value::String(tag));
+                    json = v.to_string();
+                }
+            }
+        }
         // Install our own key so the host can also TX/RX on this channel.
         self.import_session_qr(&json);
         Some(json)

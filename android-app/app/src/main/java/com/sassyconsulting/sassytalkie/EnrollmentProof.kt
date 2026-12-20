@@ -36,6 +36,39 @@ object EnrollmentProof {
         return diff == 0
     }
 
+    private const val TAG_DOMAIN = "sassytalkie-enroll-tag-v1"
+
+    /** JSON field a managed device adds to the session QR it generates. */
+    const val QR_FIELD = "enroll"
+
+    /**
+     * HMAC-SHA256(key = MDM enrollment token, TAG_DOMAIN || 0 || roomId), hex.
+     * Proves a QR came from a device holding the fleet token without putting
+     * the token in the QR. Same value as core `enrollment::enrollment_tag`.
+     */
+    fun enrollmentTag(token: String, roomId: String): String? {
+        val t = token.trim()
+        if (t.isEmpty()) return null
+        return try {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(t.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            mac.update(TAG_DOMAIN.toByteArray(Charsets.UTF_8))
+            mac.update(0)
+            mac.update(roomId.toByteArray(Charsets.UTF_8))
+            mac.doFinal().joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** True when no token is required, or [presentedTag] is the tag for [roomId]. */
+    fun enrollmentTagAcceptable(required: String?, roomId: String, presentedTag: String?): Boolean {
+        val need = required?.trim().orEmpty()
+        if (need.isEmpty()) return true
+        val expected = enrollmentTag(need, roomId) ?: return false
+        return enrollmentTokenAcceptable(expected, presentedTag)
+    }
+
     fun roomSecretProof(roomSecret: ByteArray, roomId: String, peerId: String): String? {
         if (roomSecret.size != 32 || roomId.length < 8 || peerId.isEmpty()) return null
         return try {

@@ -372,10 +372,34 @@ object SassyTalkNative {
 
     // ── QR Auth / Session ──
 
+    /** True when [json] is exactly a session this device already admitted and stored. */
+    private fun isPersistedSessionJson(json: String): Boolean {
+        val prefs = sessionPrefs() ?: return false
+        if (prefs.getString("session_json", null) == json) return true
+        return (1..8).any { prefs.getString("session_ch_$it", null) == json }
+    }
+
+    /**
+     * On a managed device, stamp the QR with the enrollment tag so other
+     * devices in the same fleet (same MDM token) accept it. No-op otherwise.
+     */
+    private fun withEnrollmentTag(json: String): String {
+        if (json.isEmpty()) return json
+        val token = appContext?.let { ManagedConfig.enrollmentToken(it) }.orEmpty()
+        if (token.isBlank()) return json
+        return try {
+            val o = org.json.JSONObject(json)
+            val tag = EnrollmentProof.enrollmentTag(token, o.optString("session_id")) ?: return json
+            o.put(EnrollmentProof.QR_FIELD, tag).toString()
+        } catch (_: Throwable) {
+            json
+        }
+    }
+
     fun generateSessionQR(durationHours: Int = 24): String {
         if (!initialized) return ""
         return try {
-            val json = nativeGenerateSessionQR(durationHours)
+            val json = withEnrollmentTag(nativeGenerateSessionQR(durationHours))
             // Persist session so it survives app restart
             if (json.isNotEmpty()) {
                 sessionPrefs()
@@ -401,11 +425,19 @@ object SassyTalkNative {
             }
             val ctx = appContext
             val required = ctx?.let { ManagedConfig.enrollmentToken(it) }.orEmpty()
-            if (!EnrollmentProof.joinAuthorized(
+            // With an MDM enrollment token configured, the QR must carry the
+            // tag a device holding that token adds when it generates the QR.
+            // The previous check compared the token with itself and always
+            // passed. Sessions this device already admitted and persisted
+            // (re-arm after reconnect) are not re-gated.
+            val presentedTag = obj?.optString(EnrollmentProof.QR_FIELD).orEmpty()
+            val tagOk = isPersistedSessionJson(qrJson) ||
+                EnrollmentProof.enrollmentTagAcceptable(required, roomId, presentedTag)
+            if (!tagOk || !EnrollmentProof.joinAuthorized(
                     roomId,
                     key.takeIf { it.size == 32 },
-                    required.takeIf { it.isNotBlank() },
-                    required.takeIf { it.isNotBlank() },
+                    null,
+                    null,
                 )
             ) {
                 Log.w(TAG, "importSessionFromQR rejected: enrollment/room-secret proof failed")
@@ -1694,8 +1726,10 @@ object SassyTalkNative {
     ): String {
         if (!initialized) return ""
         return try {
-            val json = nativeGenerateChannelQR(
-                channel, durationHours, groupName.ifEmpty { null }, cohortId?.ifEmpty { null },
+            val json = withEnrollmentTag(
+                nativeGenerateChannelQR(
+                    channel, durationHours, groupName.ifEmpty { null }, cohortId?.ifEmpty { null },
+                )
             )
             if (json.isNotEmpty()) {
                 sessionPrefs()?.edit()?.putString("session_ch_$channel", json)?.apply()
