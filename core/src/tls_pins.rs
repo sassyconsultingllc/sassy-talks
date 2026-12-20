@@ -48,7 +48,9 @@ pub fn pin_match(presented_b64: &[&str], configured_b64: &[&str]) -> bool {
     if presented_b64.is_empty() || configured_b64.is_empty() {
         return false;
     }
-    presented_b64.iter().any(|p| configured_b64.iter().any(|c| c == p))
+    presented_b64
+        .iter()
+        .any(|p| configured_b64.iter().any(|c| c == p))
 }
 
 pub fn pinning_enabled_from_env() -> bool {
@@ -75,10 +77,7 @@ mod tests {
 
     #[test]
     fn known_intermediate_matches() {
-        assert!(pin_match(
-            &[SPKI_PINS_SHA256_B64[0]],
-            SPKI_PINS_SHA256_B64
-        ));
+        assert!(pin_match(&[SPKI_PINS_SHA256_B64[0]], SPKI_PINS_SHA256_B64));
     }
 
     #[test]

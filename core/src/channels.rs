@@ -222,7 +222,10 @@ impl ScanController {
             self.cursor = 0;
         }
         if self.monitor == channel {
-            self.monitor = self.home.or_else(|| self.order.first().copied()).unwrap_or(0);
+            self.monitor = self
+                .home
+                .or_else(|| self.order.first().copied())
+                .unwrap_or(0);
         }
     }
 
@@ -312,7 +315,9 @@ impl ScanController {
         if now_ms > self.now_ms {
             self.now_ms = now_ms;
         }
-        if self.scanning && self.now_ms.saturating_sub(self.last_cursor_step_ms) >= self.cfg.dwell_ms {
+        if self.scanning
+            && self.now_ms.saturating_sub(self.last_cursor_step_ms) >= self.cfg.dwell_ms
+        {
             self.step_cursor();
             self.last_cursor_step_ms = self.now_ms;
         }
@@ -395,7 +400,11 @@ impl ScanController {
                     // still tied → lower channel number for total determinism.
                     let better = (cand.1, cand.2, std::cmp::Reverse(cand.0))
                         > (cur.1, cur.2, std::cmp::Reverse(cur.0));
-                    if better { Some(cand) } else { Some(cur) }
+                    if better {
+                        Some(cand)
+                    } else {
+                        Some(cur)
+                    }
                 }
             };
         }
@@ -448,7 +457,10 @@ mod tests {
 
     fn ctrl() -> ScanController {
         // Tight, round numbers so the timing math in tests is obvious.
-        ScanController::new(ScanConfig { dwell_ms: 100, hang_ms: 1_000 })
+        ScanController::new(ScanConfig {
+            dwell_ms: 100,
+            hang_ms: 1_000,
+        })
     }
 
     #[test]
@@ -496,7 +508,11 @@ mod tests {
         assert_eq!(c.current_monitor(), 2);
         // Hang window (1000ms from last activity @10) expires → resume scan.
         c.tick(1_011);
-        assert_ne!(c.current_monitor(), 2, "should have released ch2 after hang");
+        assert_ne!(
+            c.current_monitor(),
+            2,
+            "should have released ch2 after hang"
+        );
     }
 
     #[test]

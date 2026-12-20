@@ -57,11 +57,11 @@
 //! member sent a frame) travels inside the E2E-encrypted audio frame header,
 //! which the relay cannot read — so it never needs to appear in the clear.
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 /// Default rotation window: 15 minutes.
 ///
@@ -353,7 +353,8 @@ mod tests {
         // needs percent-encoding, so it slots straight into the WS query.
         let id = blinded_room_id(&key_a(), 1234);
         assert!(
-            id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            id.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "room id '{}' must be url-safe",
             id
         );
@@ -400,7 +401,10 @@ mod tests {
         let epoch = current_epoch(now_ms, 900);
         assert_eq!(current, blinded_room_id(&k, epoch));
         assert_eq!(next, blinded_room_id(&k, epoch + 1));
-        assert_ne!(current, next, "handoff rooms must differ across the boundary");
+        assert_ne!(
+            current, next,
+            "handoff rooms must differ across the boundary"
+        );
     }
 
     #[test]
