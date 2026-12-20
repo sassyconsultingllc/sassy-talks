@@ -48,7 +48,7 @@ fixed or decided.
 | 4 | Scenario walk-through (clock skew, replay, re-raise, buffer mode, duplicate names) | 1 medium fixed (6c24136) |
 | 5 | Side effects of pass 4 plus spot-check of riskiest hunks | 1 medium regression fixed (22e15df) |
 | 6 | Scenario walk-through of the clear high-water mark | dry on correctness; 2 cosmetic fixed (3330cfd) |
-| 7 | CI on head 0f3de93 (Kotlin, Swift, Rust, worker, desktop builds and tests) | dry: all green except build-macos (runner retired upstream) |
+| 7 | CI on head 0f3de93 (Kotlin, Swift, Rust, worker, desktop builds and tests) | dry: all green, macOS universal build included (8fcae05) |
 
 Accepted residuals (documented, not fixed here): a malicious room member can
 impersonate another member's sender id because control envelopes use the
@@ -62,5 +62,5 @@ restart has only the 24 h bound.
 | Step | State | Evidence |
 |---|---|---|
 | BRANCH / COMMIT / PUSH | done | PR #64, PR #26 |
-| CI | green on 0f3de93 (iOS sim, Android JVM, Rust fmt/clippy/tests, desktop smoke ubuntu + windows, worker, 16 KiB alignment); build-macos runner retired upstream | GitHub checks |
+| CI | green on 8fcae05 (iOS sim, Android JVM, Rust fmt/clippy/tests, desktop smoke ubuntu + windows, macOS universal build, worker, 16 KiB alignment) | GitHub checks |
 | MERGE / VERSION / TAG / RELEASE / DEPLOY | waiting on owner | SHIP TO: pr |
