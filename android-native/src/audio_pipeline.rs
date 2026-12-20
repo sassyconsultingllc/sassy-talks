@@ -228,6 +228,10 @@ fn next_stream_epoch() -> u64 {
 static PTT_BUFFER_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Set PTT buffer mode. true = buffer and burst on release. false = live stream.
+/// Absolute native transmit ceiling. Mirrors Android
+/// `TxSafetyPolicy.MAX_MAX_TX_MS` (the largest managed-config max-TX).
+pub const NATIVE_HARD_MAX_TX_MS: u64 = 300_000;
+
 pub fn set_ptt_buffer_mode(buffer: bool) {
     PTT_BUFFER_MODE.store(buffer, Ordering::SeqCst);
     info!("TX: PTT buffer mode = {}", buffer);
@@ -269,8 +273,19 @@ pub fn spawn_tx_thread(
             let mut tx_frame_index: u64 = 0;
             let mut tx_stream_epoch_ms: u64 = 0;
 
-            // Buffer for burst-send mode: accumulates wire frames during PTT
+            // Buffer for burst-send mode: accumulates wire frames during PTT.
+            // Bounded by the max-TX ceiling below (one frame per 20 ms).
             let mut tx_frame_buffer: Vec<Vec<u8>> = Vec::new();
+            // Native max-TX ceiling (D4). The Kotlin PttCoordinator has its
+            // own watchdog, but the fallback pttStart path and a lost release
+            // event bypass it; this guarantees the channel is never keyed
+            // forever regardless of which caller pressed PTT.
+            // Set to the highest value MDM may configure for the Kotlin
+            // watchdog (TxSafetyPolicy.MAX_MAX_TX_MS) so this is a backstop
+            // that never cuts a legitimately configured long transmission.
+            let max_tx = Duration::from_millis(NATIVE_HARD_MAX_TX_MS);
+            let max_buffered_frames = (NATIVE_HARD_MAX_TX_MS / 20) as usize;
+            let mut tx_started_at = std::time::Instant::now();
 
             // Send initial presence beacon so peers register us immediately on connect
             {
@@ -312,6 +327,11 @@ pub fn spawn_tx_thread(
                             let frame_count = tx_frame_buffer.len();
                             info!("TX: burst-sending {} buffered frames", frame_count);
                             for frame in tx_frame_buffer.drain(..) {
+                                // A stop/disconnect during the flush must not
+                                // block the join for the length of the clip.
+                                if !tx_running.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 let mut tm = transport.lock().unwrap();
                                 let _ = tm.send(&frame);
                                 drop(tm);
@@ -365,6 +385,7 @@ pub fn spawn_tx_thread(
                             tx_dead_frames = 0;
                             tx_frame_index = 0;
                             tx_stream_epoch_ms = next_stream_epoch();
+                            tx_started_at = std::time::Instant::now();
                             info!("TX: started recording (PTT pressed)");
                         }
                         Err(e) => {
@@ -386,6 +407,15 @@ pub fn spawn_tx_thread(
                             continue;
                         }
                     }
+                }
+
+                if tx_started_at.elapsed() >= max_tx {
+                    warn!(
+                        "TX: max transmit time ({} ms) reached; auto-releasing PTT",
+                        max_tx.as_millis()
+                    );
+                    ptt_pressed.store(false, Ordering::SeqCst);
+                    continue;
                 }
 
                 // Read one full frame from the mic — accumulate partial reads.
@@ -532,7 +562,9 @@ pub fn spawn_tx_thread(
 
                 if PTT_BUFFER_MODE.load(Ordering::SeqCst) {
                     // Buffer mode: accumulate frames, burst-send on PTT release
-                    tx_frame_buffer.push(wire_data);
+                    if tx_frame_buffer.len() < max_buffered_frames {
+                        tx_frame_buffer.push(wire_data);
+                    }
                 } else {
                     // Live mode: send immediately frame-by-frame
                     let mut tm = transport.lock().unwrap();
