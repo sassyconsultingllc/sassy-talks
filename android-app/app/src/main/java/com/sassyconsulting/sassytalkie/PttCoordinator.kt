@@ -144,6 +144,9 @@ class PttCoordinator(
         private const val BT_PRIORITY_HOLD_MS = 10_000L
         /** Hard safety ceiling for every TX source, including toggle accessories. */
         const val DEFAULT_MAX_TX_MS = 60_000L
+        /** Inbound beacon age bounds; see handleEmergencyFrame. */
+        const val EMERGENCY_MAX_AGE_MS = 24 * 60 * 60_000L
+        const val EMERGENCY_MAX_FUTURE_MS = 60 * 60_000L
 
         // Task 7.1 — Sub-audible audio path probe marker
         const val PROBE_EPOCH    = -1L  // 0xFFFFFFFFFFFFFFFF as signed Long
@@ -313,6 +316,25 @@ class PttCoordinator(
 
     private var emergencyBeaconJob: Job? = null
 
+    /** An emergency the user raised before native could activate it. */
+    private data class PendingEmergency(val kind: Byte, val coord: Pair<Int, Int>?, val note: String)
+
+    /** Non-null while an SOS is armed but native has not produced a beacon yet. */
+    @Volatile private var pendingEmergency: PendingEmergency? = null
+
+    private fun activateNative(p: PendingEmergency): ByteArray? = try {
+        SassyTalkNative.emergencyActivate(
+            kind = p.kind,
+            hasCoord = p.coord != null,
+            latE7 = p.coord?.first ?: 0,
+            lonE7 = p.coord?.second ?: 0,
+            note = p.note,
+        )
+    } catch (t: Throwable) {
+        Log.e(TAG, "EMERGENCY: native activate threw: ${t.message}")
+        null
+    }
+
     /** Latest beacon that reached nobody; re-sent every tick until it lands. */
     @Volatile private var undeliveredEmergencyFrame: ByteArray? = null
 
@@ -334,16 +356,23 @@ class PttCoordinator(
         coord: Pair<Int, Int>? = null,
         note: String = "",
     ): Boolean {
-        val frame = SassyTalkNative.emergencyActivate(
-            kind = kind,
-            hasCoord = coord != null,
-            latE7 = coord?.first ?: 0,
-            lonE7 = coord?.second ?: 0,
-            note = note,
-        ) ?: run {
-            Log.e(TAG, "EMERGENCY: native activate returned no frame")
+        val request = PendingEmergency(kind, coord, note)
+        val frame = activateNative(request) ?: run {
+            // Native not ready (cold start, radio not initialised yet, JNI
+            // failure). A distress call must never be dropped on that: arm it
+            // here and let the beacon loop keep retrying activation until
+            // native comes up. The UI shows "not delivered" meanwhile.
+            Log.e(TAG, "EMERGENCY: native not ready — armed, retrying activation every second")
+            pendingEmergency = request
+            selfEmergencyActive.value = true
+            selfEmergencyDelivered.value = false
+            try {
+                onEmergencyAudit?.invoke("self_raised_pending", "kind=$kind coord=${coord != null}")
+            } catch (_: Throwable) {}
+            startEmergencyBeacon()
             return false
         }
+        pendingEmergency = null
         val delivered = sendEmergencyBeacon(frame)
         selfEmergencyActive.value = true
         try {
@@ -376,6 +405,7 @@ class PttCoordinator(
     fun clearEmergency() {
         emergencyBeaconJob?.cancel()
         emergencyBeaconJob = null
+        pendingEmergency = null
         val frame = SassyTalkNative.emergencyClear()
         selfEmergencyActive.value = false
         selfEmergencyDelivered.value = true
@@ -395,8 +425,16 @@ class PttCoordinator(
     private fun startEmergencyBeacon() {
         if (emergencyBeaconJob?.isActive == true) return
         emergencyBeaconJob = scope.launch {
-            while (isActive && SassyTalkNative.emergencyIsActive()) {
+            while (isActive && (pendingEmergency != null || SassyTalkNative.emergencyIsActive())) {
                 delay(1_000L)
+                val pending = pendingEmergency
+                if (pending != null) {
+                    val first = activateNative(pending) ?: continue
+                    pendingEmergency = null
+                    Log.w(TAG, "EMERGENCY: native ready — pending beacon activated")
+                    sendEmergencyBeacon(first)
+                    continue
+                }
                 // A beacon that reached nobody does not wait for the core
                 // cadence: retry it every second until a transport takes it.
                 val frame = SassyTalkNative.emergencyTick() ?: undeliveredEmergencyFrame ?: continue
@@ -458,8 +496,15 @@ class PttCoordinator(
                 "emergency", "mandown" -> {
                     val timestamp = o.optLong("ts", 0L)
                     val ageMs = System.currentTimeMillis() - timestamp
-                    if (timestamp <= 0L || ageMs > 5 * 60_000L || ageMs < -60_000L) {
+                    // Wide window on purpose (D3): phones in the field drift
+                    // (no NITZ, BT-only, airplane mode), and a distress call
+                    // rejected for clock skew is a silent loss. The bound only
+                    // stops replays of day-old beacons; rejections are audited.
+                    if (timestamp <= 0L || ageMs > EMERGENCY_MAX_AGE_MS || ageMs < -EMERGENCY_MAX_FUTURE_MS) {
                         Log.w(TAG, "EMERGENCY from $sender rejected: stale/future timestamp age=${ageMs}ms")
+                        try {
+                            onEmergencyAudit?.invoke("peer_rejected_clock", "sender=$sender age_ms=$ageMs")
+                        } catch (_: Throwable) {}
                         return
                     }
                     val e = PeerEmergency(
@@ -471,9 +516,15 @@ class PttCoordinator(
                         note = o.optString("note", "").ifEmpty { null },
                         sealed = o.optBoolean("sealed", false),
                     )
-                    if (transmitting.get()) {
-                        Log.w(TAG, "Local floor released for authenticated emergency from $sender")
+                    // Preempt the local transmitter once, when the emergency
+                    // starts. Beacons repeat every 5 s for the whole incident;
+                    // releasing on each one cut responders off mid-sentence.
+                    // A device broadcasting its own emergency keeps the floor.
+                    val isNew = !peerEmergencies.value.containsKey(sender)
+                    if (isNew && transmitting.get() && !selfEmergencyActive.value) {
+                        Log.w(TAG, "Local floor released for new emergency from $sender")
                         onPttReleased()
+                        _pttRejectReason.value = "Emergency from $sender"
                     }
                     emergencyRaisedBy.putIfAbsent(sender, peerId)
                     peerEmergencies.value = peerEmergencies.value + (sender to e)
@@ -1165,22 +1216,19 @@ class PttCoordinator(
     fun restoreLocalEmergencyIndicator(active: Boolean) {
         selfEmergencyActive.value = active
         if (!active) return
-        scope.launch {
-            repeat(40) {
-                val ready = try {
-                    SassyTalkNative.isInitialized() && SassyTalkNative.isEncrypted()
-                } catch (_: Throwable) { false }
-                if (ready) {
-                    if (!SassyTalkNative.emergencyIsActive()) {
-                        raiseEmergency()
-                    } else {
-                        startEmergencyBeacon()
-                    }
-                    return@launch
-                }
-                delay(250L)
-            }
+        // Nothing has been broadcast by this process yet: never claim
+        // "delivered" until a beacon actually lands on a transport.
+        selfEmergencyDelivered.value = false
+        val nativeActive = try { SassyTalkNative.emergencyIsActive() } catch (_: Throwable) { false }
+        if (!nativeActive) {
+            // Re-arm through the pending path: the beacon loop retries native
+            // activation every second for as long as the emergency stands,
+            // instead of giving up after a fixed window while the UI still
+            // shows the SOS as active.
+            pendingEmergency = PendingEmergency(SassyTalkNative.EMERGENCY_KIND_SOS, null, "")
+            try { onEmergencyAudit?.invoke("self_restored_pending", "") } catch (_: Throwable) {}
         }
+        startEmergencyBeacon()
     }
 
     // —— Heartbeat Loop (Task 2.2) ——

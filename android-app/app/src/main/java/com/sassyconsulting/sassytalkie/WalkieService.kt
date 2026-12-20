@@ -68,6 +68,8 @@ class WalkieService : Service() {
     companion object {
         private const val TAG = "WalkieService"
         private const val CHANNEL_ID = "sassytalkie_radio"
+        private const val EMERGENCY_CHANNEL_ID = "sassytalkie_emergency"
+        private const val EMERGENCY_NOTIFICATION_TAG = "peer_emergency"
         private const val NOTIFICATION_ID = 1
         const val ACTION_TOGGLE_PTT = "com.sassyconsulting.sassytalkie.action.TOGGLE_PTT"
         /** Sent by [SassyTalkFcmService] when an inbound wake push arrives. */
@@ -188,6 +190,7 @@ class WalkieService : Service() {
             it.presenceSensor = PresenceSensor(applicationContext)
             wireCoordinatorCallbacks(it)
             it.restoreLocalEmergencyIndicator(emergencyAuditStore.selfActive)
+            observePeerEmergencies(it)
         }
         // Snapshotter is keyed to service lifetime, not multicast.
         // getActiveCohortId() guard makes it a no-op when no channel has an
@@ -726,7 +729,7 @@ class WalkieService : Service() {
         }
         coord.onEmergencyAudit = { event, detail ->
             emergencyAuditStore.selfActive = when (event) {
-                "self_raised" -> true
+                "self_raised", "self_raised_pending" -> true
                 "self_cleared" -> false
                 else -> emergencyAuditStore.selfActive
             }
@@ -1223,8 +1226,94 @@ class WalkieService : Service() {
 
     // ── Notification ──
 
+    /**
+     * Incoming SOS / man-down must reach the user wherever they are: another
+     * tab, PiP, backgrounded, or screen off. The in-app banner only exists
+     * while MainScreen is composed, so the service raises a high-importance
+     * alarm-class notification per active peer emergency and cancels it on
+     * stand-down.
+     */
+    private fun observePeerEmergencies(coord: PttCoordinator) {
+        serviceScope.launch {
+            var shown = emptySet<String>()
+            coord.peerEmergencies.collect { active ->
+                val nm = getSystemService(NotificationManager::class.java) ?: return@collect
+                for (sender in shown - active.keys) {
+                    nm.cancel(EMERGENCY_NOTIFICATION_TAG, sender.hashCode())
+                }
+                for ((sender, e) in active) {
+                    if (sender in shown) continue
+                    try {
+                        nm.notify(EMERGENCY_NOTIFICATION_TAG, sender.hashCode(), buildEmergencyNotification(sender, e))
+                    } catch (t: SecurityException) {
+                        Log.w(TAG, "Emergency notification blocked: ${t.message}")
+                    }
+                }
+                shown = active.keys
+            }
+        }
+    }
+
+    private fun buildEmergencyNotification(sender: String, e: PttCoordinator.PeerEmergency): Notification {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this, 2, launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val what = if (e.kind == "mandown") "MAN DOWN" else "SOS"
+        val body = buildString {
+            append("$sender raised an emergency.")
+            if (e.note != null) append(" \"${e.note}\"")
+            if (e.lat != null && e.lon != null) append(" Location attached.")
+            if (!e.sealed) append(" (Unverified sender)")
+        }
+        return NotificationCompat.Builder(this, EMERGENCY_CHANNEL_ID)
+            .setContentTitle("$what — $sender")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setContentIntent(pi)
+            .setAutoCancel(false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            // Lock screen shows that an emergency exists, not who or where.
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(this, EMERGENCY_CHANNEL_ID)
+                    .setContentTitle("Sassy-Talk emergency")
+                    .setContentText("A teammate raised an emergency")
+                    .setSmallIcon(android.R.drawable.stat_sys_warning)
+                    .build()
+            )
+            .build()
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val emergency = NotificationChannel(
+                EMERGENCY_CHANNEL_ID,
+                "Emergencies from your team",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "SOS and man-down alerts from people on your channel"
+                setShowBadge(true)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 600, 300, 600, 300, 600)
+                setSound(
+                    android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM),
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                setBypassDnd(true)
+            }
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(emergency)
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Sassy-Talk Radio",
@@ -1371,6 +1460,13 @@ class WalkieService : Service() {
                 } catch (_: Throwable) {
                     0L
                 }
+                // Never wipe the session key during an emergency (sent or
+                // received): the beacon needs it to stay sealed and peers
+                // need the room to hear the responder.
+                val emergency = pttCoordinator?.let {
+                    it.selfEmergencyActive.value || it.peerEmergencies.value.isNotEmpty()
+                } ?: false
+                if (emergency) lastActivityMs = System.currentTimeMillis()
                 if (timeout > 0L && System.currentTimeMillis() - lastActivityMs > timeout) {
                     Log.i(TAG, "Session idle timeout — wiping keys")
                     SessionWipe.wipe(this@WalkieService, "idle_timeout", emergencyAuditStore)

@@ -1065,10 +1065,20 @@ fun MainScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showSosConfirm = false
-                    val ok = walkieService?.pttCoordinator?.raiseEmergency() ?: false
-                    if (!ok) {
+                    val coordinator = walkieService?.pttCoordinator
+                    if (coordinator == null) {
+                        // Nothing was armed: say so plainly instead of
+                        // claiming a retry loop that does not exist.
                         scope.launch {
-                            snackbarHost.showSnackbar("SOS not sent yet — no connection. Retrying every second.")
+                            snackbarHost.showSnackbar(
+                                message = "SOS NOT SENT — the radio service is not running. Reopen SassyTalk and press SOS again.",
+                                withDismissAction = true,
+                                duration = SnackbarDuration.Indefinite,
+                            )
+                        }
+                    } else if (!coordinator.raiseEmergency()) {
+                        scope.launch {
+                            snackbarHost.showSnackbar("SOS armed but not delivered yet — no connection. Retrying every second.")
                         }
                     }
                 }) {
@@ -1083,7 +1093,7 @@ fun MainScreen(
             title = { Text("Broadcast emergency?", color = EmergencyRed) },
             text = {
                 Text(
-                    "Every device on this channel will show a full-screen alert with your " +
+                    "Every device on this channel gets an emergency alert with your " +
                         "name until you stand down. Use \"I'M OK\" on the banner to clear it.",
                     color = TextGray,
                     fontSize = 14.sp,
