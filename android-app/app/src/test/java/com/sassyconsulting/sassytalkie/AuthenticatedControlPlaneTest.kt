@@ -62,6 +62,19 @@ class AuthenticatedControlPlaneTest {
     }
 
     @Test
+    fun `emergency raise tolerates a skewed sender clock but clear does not`() {
+        val hour = 60 * 60 * 1000L
+        val f = AuthenticatedControlCodec.Companion::withinFreshness
+        assertTrue(f(ControlFrame.OP_EMERGENCY, 6 * hour))
+        assertTrue(f(ControlFrame.OP_MANDOWN, -30 * 60 * 1000L))
+        assertTrue(!f(ControlFrame.OP_EMERGENCY, 25 * hour))
+        assertTrue(!f(ControlFrame.OP_MANDOWN, -2 * hour))
+        assertTrue(!f(ControlFrame.OP_EMERGENCY_CLEAR, 6 * hour))
+        assertTrue(!f(ControlFrame.OP_WAKE, 121_000L))
+        assertTrue(f(ControlFrame.OP_WAKE, 60_000L))
+    }
+
+    @Test
     fun `rebuilt codec under the same epoch keeps its sequence and is still accepted`() {
         // Channel switch / PSK refresh rebuilds the sender's codec. The peer's
         // window still remembers the old high-water mark for (sender, epoch).
