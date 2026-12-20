@@ -28,7 +28,7 @@
 # Required env:
 #   CLOUDFLARE_ACCOUNT_ID    — Sassy Consulting LLC account ID
 # Required tools on PATH:
-#   wrangler (or npx wrangler@latest), curl, sha256sum, jq, sed
+#   wrangler (or npx wrangler@4), curl, sha256sum, jq, sed
 set -euo pipefail
 
 VERSION="${1:?usage: ship.sh <version>  (e.g. 2.7.6)}"
@@ -111,7 +111,7 @@ echo "  APK ${APK_SIZE} bytes, sha256 ${APK_HASH:0:16}…"
 echo "  AAB ${AAB_SIZE} bytes"
 
 # 2) versioned R2 pushes (these work reliably)
-WRANGLER="npx --yes wrangler@latest"
+WRANGLER="npx --yes wrangler@4"
 APK_KEY="sassy-talk/android/sassytalkie-v${VERSION}.apk"
 AAB_KEY="sassy-talk/android/sassytalkie-v${VERSION}.aab"
 

@@ -19,7 +19,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$PromoCode = "10241991",
+    # No default: a committed code is a public free unlock. Empty means a
+    # random 12-character code is generated with the OS CSPRNG.
+    [string]$PromoCode = "",
     [int]$PromoMaxRedemptions = 200
 )
 
@@ -28,14 +30,24 @@ $Root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $RelayDir = Join-Path $Root "cloudflare-worker"
 $WebsiteDir = "V:\Projects\sassyconsultingllc-cloudflare"
 
+# Get-Random is not a CSPRNG; LICENSE_SALT and LICENSE_ADMIN_TOKEN must be.
 function New-Hex([int]$Bytes = 32) {
-    -join ((1..$Bytes) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+    $buf = [byte[]]::new($Bytes)
+    [System.Security.Cryptography.RandomNumberGenerator]::Fill($buf)
+    -join ($buf | ForEach-Object { '{0:x2}' -f $_ })
+}
+
+function New-PromoCode([int]$Length = 12) {
+    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    -join ((1..$Length) | ForEach-Object {
+        $alphabet[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($alphabet.Length)]
+    })
 }
 
 function Set-Secret([string]$Name, [string]$Value, [string]$Dir) {
     Push-Location $Dir
     try {
-        $Value | npx --yes wrangler@latest secret put $Name | Out-Null
+        $Value | npx --yes wrangler@4 secret put $Name | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "wrangler secret put $Name failed" }
         Write-Host "  secret: $Name" -ForegroundColor Green
     } finally { Pop-Location }
@@ -48,7 +60,7 @@ $admin = if ($env:LICENSE_ADMIN_TOKEN) { $env:LICENSE_ADMIN_TOKEN } else { New-H
 
 Write-Host "[1/6] D1 schema (sassytalkie-licenses)"
 Push-Location $RelayDir
-npx --yes wrangler@latest d1 execute sassytalkie-licenses --remote --file=schema/licenses.sql
+npx --yes wrangler@4 d1 execute sassytalkie-licenses --remote --file=schema/licenses.sql
 if ($LASTEXITCODE -ne 0) { throw "D1 schema apply failed" }
 Pop-Location
 
@@ -56,7 +68,7 @@ Write-Host "[2/6] Relay secrets + deploy"
 Set-Secret 'LICENSE_SALT' $salt $RelayDir
 Set-Secret 'LICENSE_ADMIN_TOKEN' $admin $RelayDir
 Push-Location $RelayDir
-npx --yes wrangler@latest deploy 2>&1 | Select-Object -Last 5
+npx --yes wrangler@4 deploy 2>&1 | Select-Object -Last 5
 if ($LASTEXITCODE -ne 0) { throw "relay deploy failed" }
 Pop-Location
 
@@ -65,7 +77,7 @@ Set-Secret 'LICENSE_RELAY_ADMIN_TOKEN' $admin $WebsiteDir
 
 Write-Host "[4/6] Website worker deploy"
 Push-Location $WebsiteDir
-npx --yes wrangler@latest deploy 2>&1 | Select-Object -Last 5
+npx --yes wrangler@4 deploy 2>&1 | Select-Object -Last 5
 if ($LASTEXITCODE -ne 0) { throw "website deploy failed" }
 Pop-Location
 
@@ -85,6 +97,7 @@ if (-not $env:SKIP_LS) {
 }
 
 if (-not $env:SKIP_PROMO) {
+    if (-not $PromoCode) { $PromoCode = New-PromoCode }
     Write-Host "[6/6] Friends & family promo: $PromoCode"
     $env:LICENSE_ADMIN_TOKEN = $admin
     & (Join-Path $PSScriptRoot "create-sassytalk-promo.ps1") `
