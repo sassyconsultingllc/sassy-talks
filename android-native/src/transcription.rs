@@ -7,7 +7,7 @@
 /// `transcribe(pcm_16k_f32) -> String` interface. Audio must be
 /// 16 kHz mono float; use `downsample_48k_to_16k` to convert from
 /// the codec's native 48 kHz i16 format.
-
+use crate::lock_order::LockRecover;
 use crate::whisper_ffi as ffi;
 use log::{error, info};
 use std::ffi::{CStr, CString};
@@ -72,13 +72,15 @@ impl WhisperEngine {
         }
 
         // Convert C string result to Rust String
-        let c_str = unsafe {
-            CStr::from_ptr(result_buf.as_ptr() as *const std::os::raw::c_char)
-        };
+        let c_str = unsafe { CStr::from_ptr(result_buf.as_ptr() as *const std::os::raw::c_char) };
         let text = c_str.to_string_lossy().trim().to_string();
 
         if !text.is_empty() {
-            info!("Whisper: {} segments, text: {}", n_segments, &text[..text.len().min(80)]);
+            info!(
+                "Whisper: {} segments, text: {}",
+                n_segments,
+                &text[..text.len().min(80)]
+            );
         }
 
         text
@@ -122,7 +124,7 @@ static WHISPER_ENGINE: once_cell::sync::Lazy<Mutex<Option<WhisperEngine>>> =
 pub fn init_global(model_path: &str) -> bool {
     match WhisperEngine::load(model_path) {
         Ok(engine) => {
-            let mut guard = WHISPER_ENGINE.lock().unwrap();
+            let mut guard = WHISPER_ENGINE.lock_or_recover();
             *guard = Some(engine);
             true
         }
@@ -136,7 +138,7 @@ pub fn init_global(model_path: &str) -> bool {
 /// Transcribe 16 kHz f32 PCM using the global engine.
 /// Returns empty string if engine not loaded or inference fails.
 pub fn transcribe_global(samples_16k: &[f32]) -> String {
-    let guard = WHISPER_ENGINE.lock().unwrap();
+    let guard = WHISPER_ENGINE.lock_or_recover();
     match guard.as_ref() {
         Some(engine) => engine.transcribe(samples_16k),
         None => {

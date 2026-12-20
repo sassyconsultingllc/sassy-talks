@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-24WLN3AIQG6I
+use crate::lock_order::LockRecover;
 use log::{error, info, warn};
 /// Cellular Transport Module — WebSocket relay via Cloudflare Durable Objects
 ///
@@ -156,7 +157,7 @@ impl PacketQueue {
     }
 
     fn push_inner(&self, data: Vec<u8>, queued_at: Instant, keep: bool) {
-        let mut q = self.inner.lock().unwrap();
+        let mut q = self.inner.lock_or_recover();
         self.drop_stale_locked(&mut q, Instant::now());
         if q.len() >= self.max_size {
             q.pop_front(); // Drop oldest to prevent unbounded growth
@@ -187,25 +188,25 @@ impl PacketQueue {
     /// Returns true if queue is more than ~75% full (backpressure signal).
     /// Was 50% — too eager for dual-path skip under brief bursts.
     pub fn is_congested(&self) -> bool {
-        let len = self.inner.lock().unwrap().len();
+        let len = self.inner.lock_or_recover().len();
         len > self.max_size * 3 / 4
     }
 
     /// Pop a packet (FIFO). Returns None if empty.
     pub fn pop(&self) -> Option<Vec<u8>> {
-        let mut q = self.inner.lock().unwrap();
+        let mut q = self.inner.lock_or_recover();
         self.drop_stale_locked(&mut q, Instant::now());
         q.pop_front().map(|p| p.data)
     }
 
     /// Number of queued packets
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock_or_recover().len()
     }
 
     /// Clear all queued packets
     pub fn clear(&self) {
-        self.inner.lock().unwrap().clear();
+        self.inner.lock_or_recover().clear();
     }
 
     pub fn oldest_age_ms(&self) -> i64 {

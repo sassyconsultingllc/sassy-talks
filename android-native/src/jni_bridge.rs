@@ -3333,7 +3333,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     };
 
     env.new_string(&url)
-        .unwrap_or_else(|_| env.new_string("").unwrap())
+        .unwrap_or_else(|_| JString::from(JObject::null()))
 }
 
 /// JNI: Called when Kotlin WebSocket connects successfully
@@ -3464,7 +3464,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     };
 
     env.new_string(&stats)
-        .unwrap_or_else(|_| env.new_string("{}").unwrap())
+        .unwrap_or_else(|_| JString::from(JObject::null()))
 }
 
 /// JNI: Check if WiFi transport has discovered peers

@@ -13,6 +13,7 @@
 //! external accessory is present. Re-assert is a no-op when already on the
 //! desired sink so focus/packet events do not flap.
 
+use crate::lock_order::LockRecover;
 use jni::objects::{GlobalRef, JObject, JObjectArray, JValue};
 use jni::JNIEnv;
 use log::{info, warn};
@@ -106,7 +107,7 @@ fn apply_route() -> Result<(), String> {
     // Record the saved state as soon as the mode has changed. If a later
     // routing call fails, release() can still restore the phone's mode.
     if first_engage {
-        let mut guard = ROUTER.lock().unwrap();
+        let mut guard = ROUTER.lock_or_recover();
         *guard = Some(RouterState {
             am: am_ref.clone(),
             saved_mode,
@@ -201,7 +202,7 @@ pub fn pin_track(track: &JObject) -> Result<(), String> {
 }
 
 pub fn release() {
-    let mut guard = ROUTER.lock().unwrap();
+    let mut guard = ROUTER.lock_or_recover();
     let state = match guard.take() {
         Some(s) if s.active => s,
         _ => return,
