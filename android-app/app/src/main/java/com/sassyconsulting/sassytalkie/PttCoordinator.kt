@@ -146,6 +146,8 @@ class PttCoordinator(
         const val DEFAULT_MAX_TX_MS = 60_000L
         /** Inbound beacon age bounds; see handleEmergencyFrame. */
         const val EMERGENCY_MAX_AGE_MS = 24 * 60 * 60_000L
+        /** Bound on shown incidents (and notifications), as in core peer_emergency. */
+        const val MAX_PEER_EMERGENCIES = 64
         const val EMERGENCY_MAX_FUTURE_MS = 60 * 60_000L
 
         // Task 7.1 — Sub-audible audio path probe marker
@@ -338,7 +340,6 @@ class PttCoordinator(
     /** Latest beacon that reached nobody; re-sent every tick until it lands. */
     @Volatile private var undeliveredEmergencyFrame: ByteArray? = null
 
-    /** Envelope-authenticated peer that raised each active emergency (by sender id). */
     /** Guards read-modify-write of [peerEmergencies] across relay and BLE threads. */
     private val peerEmergencyLock = Any()
 
@@ -490,27 +491,18 @@ class PttCoordinator(
         // Incidents are keyed by the AUTHENTICATED envelope sender. The name in
         // the payload is the device name, which repeats ("Pixel 8") and which
         // any member could claim; it is only a display label.
-        val op = raw.firstOrNull()
-        val json = SassyTalkNative.emergencyDecode(raw)
+        val json = SassyTalkNative.emergencyDecode(raw) ?: run {
+            // Includes a body sealed under a key this phone no longer holds:
+            // raising it would let a replayed pre-rekey beacon start a fresh
+            // alarm, so it is dropped as before.
+            Log.w(TAG, "EMERGENCY: undecodable frame from $peerId — dropped")
+            return
+        }
         val o = try {
-            json?.let { org.json.JSONObject(it) }
-        } catch (_: Throwable) {
-            null
-        } ?: when (op) {
-            // The envelope proved room membership but the body would not open
-            // (e.g. this phone is on a different audio key mid-rekey). The
-            // distress call itself still counts; raise it without details.
-            ControlFrame.OP_EMERGENCY, ControlFrame.OP_MANDOWN -> org.json.JSONObject()
-                .put("op", if (op == ControlFrame.OP_MANDOWN) "mandown" else "emergency")
-                .put("kind", if (op == ControlFrame.OP_MANDOWN) "mandown" else "sos")
-                .put("ts", System.currentTimeMillis())
-            ControlFrame.OP_EMERGENCY_CLEAR -> org.json.JSONObject()
-                .put("op", "clear")
-                .put("ts", Long.MAX_VALUE)
-            else -> {
-                Log.w(TAG, "EMERGENCY: undecodable frame from $peerId — dropped")
-                return
-            }
+            org.json.JSONObject(json)
+        } catch (t: Throwable) {
+            Log.w(TAG, "EMERGENCY: bad decode JSON from $peerId: ${t.message}")
+            return
         }
         val label = o.optString("sender", "").ifEmpty { peerId }
         synchronized(peerEmergencyLock) {
@@ -540,6 +532,10 @@ class PttCoordinator(
                         return
                     }
                     val previous = peerEmergencies.value[peerId]
+                    if (previous == null && peerEmergencies.value.size >= MAX_PEER_EMERGENCIES) {
+                        Log.w(TAG, "EMERGENCY from $label dropped: $MAX_PEER_EMERGENCIES incidents already shown")
+                        return
+                    }
                     val e = PeerEmergency(
                         senderId = label,
                         kind = o.optString("kind", "sos"),

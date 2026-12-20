@@ -231,9 +231,11 @@ pub fn unpack_wire_frame(data: &[u8]) -> Result<(u8, u8, String, String, u64, Ve
 /// [`FRESHNESS_HARD_MAX_MS`] old by our clock are refused outright, which also
 /// covers the first frames after a restart before an offset is learned.
 pub struct AudioFreshness {
-    /// sender -> (smallest (now - timestamp) seen, i.e. its freshest offset;
-    /// receiver time of the last accepted frame).
-    offsets: std::collections::HashMap<String, (i64, u64)>,
+    /// sender -> (current baseline offset; receiver time of the last
+    /// accepted frame; the smallest offset ever seen, which re-learning can
+    /// never move more than an hour past, so replays cannot be chained back
+    /// an hour at a time).
+    offsets: std::collections::HashMap<String, (i64, u64, i64)>,
     order: std::collections::VecDeque<String>,
 }
 
@@ -276,16 +278,17 @@ impl AudioFreshness {
             return false;
         }
         match self.offsets.get_mut(sender_id) {
-            Some((best, last_ms)) => {
+            Some((best, last_ms, floor)) => {
                 if offset < *best {
                     *best = offset;
                     *last_ms = now_ms;
+                    *floor = (*floor).min(offset);
                     true
                 } else if offset - *best <= FRESHNESS_TOLERANCE_MS {
                     *last_ms = now_ms;
                     true
                 } else if now_ms.saturating_sub(*last_ms) >= FRESHNESS_RELEARN_GAP_MS
-                    && offset - *best <= FRESHNESS_RELEARN_MAX_SHIFT_MS
+                    && offset - *floor <= FRESHNESS_RELEARN_MAX_SHIFT_MS
                 {
                     *best = offset;
                     *last_ms = now_ms;
@@ -300,7 +303,8 @@ impl AudioFreshness {
                         self.offsets.remove(&old);
                     }
                 }
-                self.offsets.insert(sender_id.to_string(), (offset, now_ms));
+                self.offsets
+                    .insert(sender_id.to_string(), (offset, now_ms, offset));
                 self.order.push_back(sender_id.to_string());
                 true
             }
@@ -329,6 +333,20 @@ mod freshness_tests {
         // after a pause.
         assert!(!f.accept("a", NOW - skew - 7_200_000, NOW + 2_000));
         assert!(!f.accept("a", NOW - skew - 7_200_000, NOW + 200_000));
+    }
+
+    #[test]
+    fn replays_cannot_be_chained_back_an_hour_at_a_time() {
+        let mut f = AudioFreshness::new();
+        assert!(f.accept("a", NOW, NOW));
+        let hour = 3_600_000u64;
+        // 50 min back after a pause: allowed once (clock-correction path).
+        let t1 = NOW + 61_000;
+        assert!(f.accept("a", t1 - 61_000 - 50 * 60_000, t1));
+        // Another 50 min back after another pause would total 100 min.
+        let t2 = t1 + 61_000;
+        assert!(!f.accept("a", t2 - 122_000 - 100 * 60_000, t2));
+        assert!(!f.accept("a", NOW - 2 * hour, t2 + 61_000));
     }
 
     #[test]

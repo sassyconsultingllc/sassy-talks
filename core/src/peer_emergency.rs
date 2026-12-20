@@ -10,10 +10,12 @@
 //! - The beacon arrives inside an authenticated control envelope, so incidents
 //!   are keyed by the envelope's sender (`authenticated_peer`). The name inside
 //!   the payload is only a display label: two phones both named "Pixel 8" are
-//!   two incidents, and nobody can pre-register someone else's name.
-//! - A clear is accepted only from the peer that raised the emergency and only
-//!   when it is not older than the active beacon, so a room member cannot
-//!   silence someone else's SOS.
+//!   two incidents. Limit: the envelope key is the shared room key, so a
+//!   malicious room MEMBER can still claim another member's sender id. Per-
+//!   device signing keys are the fix; outsiders and the relay cannot.
+//! - A clear is accepted only under the raiser's envelope sender id and only
+//!   when it is not older than the incident's latest beacon, so a replayed old
+//!   clear cannot silence a newer incident.
 //! - The timestamp window is wide (24 h past, 1 h future): field phones drift
 //!   and a distress call rejected for clock skew is a silent loss.
 
@@ -93,12 +95,8 @@ impl PeerEmergencies {
         let body: &[u8] = unsealed.as_deref().unwrap_or(payload);
 
         if op == OP_EMERGENCY_CLEAR {
-            let clear = match EmergencyClear::decode(body) {
-                Ok(c) => c,
-                // Unopenable body from the raiser's own authenticated
-                // envelope: still a stand-down (see the raise path below).
-                Err(_) if !sealed => EmergencyClear::new("", u64::MAX),
-                Err(_) => return PeerEmergencyEvent::Rejected("malformed"),
+            let Ok(clear) = EmergencyClear::decode(body) else {
+                return PeerEmergencyEvent::Rejected("malformed");
             };
             // Only the raiser's own envelope can clear its incident.
             let Some(active) = self.active.get(authenticated_peer) else {
@@ -112,24 +110,11 @@ impl PeerEmergencies {
             return PeerEmergencyEvent::Cleared { sender: label };
         }
 
-        let signal = match EmergencySignal::decode(body) {
-            Ok(sig) => sig,
-            // The envelope already proved room membership. If the sealed body
-            // cannot be opened (receiver on a different audio key, e.g. mid
-            // rekey) the distress call itself still counts: raise it without
-            // the private details instead of dropping it.
-            Err(_) if !sealed => EmergencySignal::new(
-                "",
-                if op == OP_MANDOWN {
-                    EmergencyKind::ManDown
-                } else {
-                    EmergencyKind::Sos
-                },
-                now_ms,
-                None,
-                None,
-            ),
-            Err(_) => return PeerEmergencyEvent::Rejected("malformed"),
+        // An undecodable body (including one sealed under a key this phone
+        // no longer holds) is refused: raising it would let a replayed
+        // pre-rekey beacon start a fresh alarm stamped "now".
+        let Ok(signal) = EmergencySignal::decode(body) else {
+            return PeerEmergencyEvent::Rejected("malformed");
         };
         let ts = signal.timestamp_ms;
         if ts == 0
@@ -360,15 +345,10 @@ mod tests {
     #[test]
     fn malformed_and_flood_are_bounded() {
         let mut r = PeerEmergencies::new();
-        // An undecodable body behind a valid envelope is still a distress call.
-        match r.on_frame("p", OP_EMERGENCY, &[9, 9], none, NOW) {
-            PeerEmergencyEvent::Raised(e) => {
-                assert_eq!(e.sender, "p");
-                assert!(e.lat.is_none() && e.note.is_none());
-            }
-            other => panic!("{other:?}"),
-        }
-        r.clear_all();
+        assert_eq!(
+            r.on_frame("p", OP_EMERGENCY, &[9, 9], none, NOW),
+            PeerEmergencyEvent::Rejected("malformed")
+        );
         for i in 0..MAX_TRACKED {
             let (op, p) = sos(&format!("s{i}"), NOW);
             r.on_frame(&format!("p{i}"), op, &p, none, NOW);
