@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-LHS4NNFF3YYT
+use log::info;
 /// WiFi Direct (Wi-Fi P2P) Module
 ///
 /// Manages WiFi Direct group state reported by the Kotlin side.
@@ -13,9 +14,7 @@
 ///
 /// WiFi Direct is Android-only. For cross-platform (iPhone, Desktop), devices
 /// must be on the same WiFi network and use multicast directly.
-
 use std::net::Ipv4Addr;
-use log::info;
 
 /// WiFi Direct group role
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,13 +100,26 @@ impl WifiDirectManager {
     }
 
     /// Called by Kotlin when connection state changes
-    pub fn on_connection_changed(&mut self, connected: bool, is_owner: bool, group_owner_ip: Option<Ipv4Addr>, interface: Option<String>) {
+    pub fn on_connection_changed(
+        &mut self,
+        connected: bool,
+        is_owner: bool,
+        group_owner_ip: Option<Ipv4Addr>,
+        interface: Option<String>,
+    ) {
         if connected {
             self.state = WifiDirectState::Connected;
-            self.role = if is_owner { GroupRole::Owner } else { GroupRole::Client };
+            self.role = if is_owner {
+                GroupRole::Owner
+            } else {
+                GroupRole::Client
+            };
             self.group_owner_address = group_owner_ip;
             self.interface_name = interface;
-            info!("WiFi Direct: connected as {:?}, GO address: {:?}", self.role, self.group_owner_address);
+            info!(
+                "WiFi Direct: connected as {:?}, GO address: {:?}",
+                self.role, self.group_owner_address
+            );
         } else {
             self.state = WifiDirectState::Available;
             self.role = GroupRole::None;
@@ -196,13 +208,11 @@ mod tests {
         mgr.on_discovery_started();
         assert_eq!(mgr.get_state(), WifiDirectState::Discovering);
 
-        mgr.on_peers_changed(vec![
-            WifiDirectPeer {
-                device_name: "Galaxy S24".into(),
-                device_address: "AA:BB:CC:DD:EE:FF".into(),
-                is_group_owner: false,
-            },
-        ]);
+        mgr.on_peers_changed(vec![WifiDirectPeer {
+            device_name: "Galaxy S24".into(),
+            device_address: "AA:BB:CC:DD:EE:FF".into(),
+            is_group_owner: false,
+        }]);
         assert!(mgr.has_peers());
         assert_eq!(mgr.get_peers().len(), 1);
 
@@ -217,7 +227,10 @@ mod tests {
         );
         assert!(mgr.is_connected());
         assert_eq!(mgr.get_role(), GroupRole::Owner);
-        assert_eq!(mgr.group_owner_address(), Some(Ipv4Addr::new(192, 168, 49, 1)));
+        assert_eq!(
+            mgr.group_owner_address(),
+            Some(Ipv4Addr::new(192, 168, 49, 1))
+        );
 
         mgr.on_connection_changed(false, false, None, None);
         assert!(!mgr.is_connected());
