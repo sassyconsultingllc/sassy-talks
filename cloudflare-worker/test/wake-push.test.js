@@ -3,7 +3,8 @@
 // CodeMark: SCLLC1-sassytalkie-WAKEPUSHTEST1
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { routeWakePush, normalizeWakePlatform } from "../src/wake-push.js";
-import { sendApnsWakePush, apnsConfigGaps } from "../src/apns.js";
+import { sendApnsWakePush, apnsConfigGaps, isApnsTokenDead } from "../src/apns.js";
+import { isFcmTokenDead } from "../src/fcm.js";
 import { attachedPeers, ATTACHED_FRESH_MS } from "../src/ptt-relay.js";
 
 afterEach(() => {
@@ -114,5 +115,21 @@ describe("attachedPeers", () => {
       now,
     );
     expect(got.size).toBe(0);
+  });
+});
+
+describe("dead-token classification", () => {
+  it("FCM: only UNREGISTERED drops a registration, not a bare 404 or INVALID_ARGUMENT", () => {
+    expect(isFcmTokenDead(404, "UNREGISTERED")).toBe(true);
+    expect(isFcmTokenDead(404, "")).toBe(false); // wrong project_id
+    expect(isFcmTokenDead(404, "NOT_FOUND")).toBe(false);
+    expect(isFcmTokenDead(400, "INVALID_ARGUMENT")).toBe(false);
+  });
+
+  it("APNs: only 410 / Unregistered drops a registration, not config errors", () => {
+    expect(isApnsTokenDead(410, "")).toBe(true);
+    expect(isApnsTokenDead(400, "Unregistered")).toBe(true);
+    expect(isApnsTokenDead(400, "BadDeviceToken")).toBe(false); // sandbox flag wrong
+    expect(isApnsTokenDead(400, "DeviceTokenNotForTopic")).toBe(false); // bundle id wrong
   });
 });

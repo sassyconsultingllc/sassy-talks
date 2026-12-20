@@ -97,11 +97,12 @@ export async function sendApnsWakePush(env, token, roomId) {
     reason = body?.reason || "";
   } catch { /* non-JSON */ }
 
-  // 410 Gone / BadDeviceToken / Unregistered → drop the presence row
-  const stale = res.status === 410
-    || reason === "BadDeviceToken"
-    || reason === "Unregistered"
-    || reason === "DeviceTokenNotForTopic";
+  const stale = isApnsTokenDead(res.status, reason);
+  if (!stale && (reason === "BadDeviceToken" || reason === "DeviceTokenNotForTopic")) {
+    // Every token fails this way when APNS_BUNDLE_ID or APNS_USE_SANDBOX is
+    // wrong. Keep the registrations and make the misconfiguration loud.
+    console.error(`APNs rejected token with ${reason}: check APNS_BUNDLE_ID / APNS_USE_SANDBOX`);
+  }
   return {
     ok: false,
     status: res.status,
@@ -171,4 +172,14 @@ function b64urlBytes(bytes) {
 /** Test helper: which required env names are absent (never returns values). */
 export function apnsConfigGaps(env) {
   return missingApnsSecrets(env);
+}
+
+/**
+ * Only 410 / Unregistered means the device token is dead. BadDeviceToken and
+ * DeviceTokenNotForTopic are also what EVERY token returns when the bundle id
+ * or sandbox flag is misconfigured; dropping rows on them wiped every iOS
+ * wake registration on the first wake after a bad deploy.
+ */
+export function isApnsTokenDead(status, reason) {
+  return status === 410 || reason === "Unregistered";
 }

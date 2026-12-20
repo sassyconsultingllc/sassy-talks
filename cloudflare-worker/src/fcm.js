@@ -106,11 +106,18 @@ export async function sendWakePush(env, token, roomId) {
     if (!errCode) errCode = body?.error?.status || "";
   } catch { /* non-JSON error body */ }
 
-  // Only UNREGISTERED means the token is dead. INVALID_ARGUMENT also covers
-  // a malformed request, and treating it as stale let one bad payload field
-  // wipe every wake registration in the room.
-  const stale = res.status === 404 || errCode === "UNREGISTERED";
+  const stale = isFcmTokenDead(res.status, errCode);
   return { ok: false, status: res.status, error: errMsg || errCode || `HTTP ${res.status}`, stale };
+}
+
+/**
+ * Only UNREGISTERED means the token is dead. INVALID_ARGUMENT also covers a
+ * malformed request, and a bare 404 is also what a wrong project_id returns:
+ * treating either as stale let one config mistake wipe every Android wake
+ * registration the first time a wake fired.
+ */
+export function isFcmTokenDead(status, errCode) {
+  return errCode === "UNREGISTERED";
 }
 
 async function getAccessToken(sa) {
