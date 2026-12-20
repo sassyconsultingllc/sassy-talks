@@ -164,6 +164,8 @@ pub struct AppStatus {
     pub channel_busy: bool,
     /// Why our last transmission ended on its own (preempted / time limit).
     pub tx_notice: Option<String>,
+    /// Teammates currently in SOS / man-down, until their raiser clears it.
+    pub peer_emergencies: Vec<sassytalkie_core::peer_emergency::PeerEmergency>,
 }
 
 /// Get application status
@@ -185,6 +187,12 @@ pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus, St
         is_receiving,
         channel_busy,
         tx_notice,
+        peer_emergencies: crate::transport::control_plane::peer_emergencies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active()
+            .cloned()
+            .collect(),
     })
 }
 

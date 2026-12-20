@@ -562,7 +562,35 @@ impl CellularTransport {
                 );
                 return;
             }
-            ControlAction::Heartbeat | ControlAction::Emergency | ControlAction::InstalledPq => {
+            ControlAction::Heartbeat | ControlAction::InstalledPq => {
+                return;
+            }
+            ControlAction::Emergency {
+                sender,
+                opcode,
+                payload,
+            } => {
+                use sassytalkie_core::peer_emergency::PeerEmergencyEvent;
+                let event = super::control_plane::peer_emergencies()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_frame(
+                        &sender,
+                        opcode,
+                        &payload,
+                        |p| self.crypto.lock().unwrap().decrypt(p).ok(),
+                        now_ms,
+                    );
+                match event {
+                    PeerEmergencyEvent::Raised(e) => {
+                        warn!("Cellular: peer emergency raised kind={}", e.kind)
+                    }
+                    PeerEmergencyEvent::Cleared { .. } => info!("Cellular: peer emergency cleared"),
+                    PeerEmergencyEvent::Rejected(why) => {
+                        warn!("Cellular: peer emergency frame rejected reason={}", why)
+                    }
+                    PeerEmergencyEvent::Refreshed => {}
+                }
                 return;
             }
             ControlAction::FloorStart { sender, start } => {

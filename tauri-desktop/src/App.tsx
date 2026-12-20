@@ -150,12 +150,26 @@ export default function App() {
     // `audio_level` / `receiving` events; do not subscribe to dead event names.
     let hadPeers = false;
     let wasReceiving = false;
+    const alertedEmergencies = new Set<string>();
 
     // Status polling (250ms for status + peers, no network info here)
     statusIntervalRef.current = window.setInterval(async () => {
       try {
         const s = await invoke<AppStatus>('get_status');
         setStatus(s);
+        // A teammate's SOS: alarm once per incident, banner until cleared.
+        const active = new Set((s.peer_emergencies ?? []).map((e) => e.sender));
+        for (const e of s.peer_emergencies ?? []) {
+          if (!alertedEmergencies.has(e.sender)) {
+            alertedEmergencies.add(e.sender);
+            Sounds.error();
+            window.setTimeout(() => Sounds.error(), 400);
+            window.setTimeout(() => Sounds.error(), 800);
+          }
+        }
+        for (const sender of Array.from(alertedEmergencies)) {
+          if (!active.has(sender)) alertedEmergencies.delete(sender);
+        }
         setIsTransmitting(s.is_transmitting);
         setIsReceiving(s.is_receiving);
         if (s.tx_notice) {
@@ -1003,6 +1017,16 @@ export default function App() {
 
   return (
     <div className="app">
+      {(status?.peer_emergencies ?? []).map((e) => (
+        <div className="emergency-banner" role="alert" key={e.sender}>
+          <strong>{e.kind === 'mandown' ? 'MAN DOWN' : 'SOS'}: {e.sender}</strong>
+          {e.lat != null && e.lon != null && (
+            <span> {e.lat.toFixed(5)}, {e.lon.toFixed(5)}</span>
+          )}
+          {e.note && <span> - {e.note}</span>}
+          {!e.sealed && <span> (sender not verified)</span>}
+        </div>
+      ))}
       {currentView === 'lobby' && renderLobby()}
       {currentView === 'walkie' && renderWalkie()}
       {currentView === 'settings' && renderSettings()}
