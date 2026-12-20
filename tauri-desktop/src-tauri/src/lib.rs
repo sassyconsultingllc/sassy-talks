@@ -52,8 +52,6 @@ pub use audio::{AudioDeviceInfo, AudioEngine, AudioState};
 pub use codec::{AudioFrame, OpusDecoder, OpusEncoder, FRAME_SIZE, SAMPLE_RATE};
 pub use protocol::{Packet, PacketType};
 pub use security::CryptoEngine;
-pub use tones::{ToneError, TonePlayer, ToneType};
-pub use transport::{PeerInfo, TransportConfig, TransportManager};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -61,7 +59,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
+pub use tones::{ToneError, TonePlayer, ToneType};
 use tracing::{error, info, warn};
+pub use transport::{PeerInfo, TransportConfig, TransportManager};
 // Use centralized version constant
 pub use constants::VERSION;
 
@@ -296,7 +296,7 @@ impl AppState {
         };
         let cell = transport::CellularTransport::new(config, crypto, psk);
         cell.set_channel(channel); // stamp the right channel into relay wire frames
-        // Await the first dial so auth/connect failures surface to the caller.
+                                   // Await the first dial so auth/connect failures surface to the caller.
         cell.connect().await?;
         let audio_rx = cell
             .take_audio_receiver()
@@ -323,18 +323,33 @@ impl AppState {
     /// persist it. Best-effort — a write failure only loses the display record.
     fn record_cohort_join(&self, qr_json: &str, channel: u8, room_id: &str, cohort_id: String) {
         let v: serde_json::Value = serde_json::from_str(qr_json).unwrap_or(serde_json::Value::Null);
-        let group_name = v.get("group_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let host_device = v.get("device").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let group_name = v
+            .get("group_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let host_device = v
+            .get("device")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let json = {
-            let mut h = self.cohort_history.lock().unwrap_or_else(|e| e.into_inner());
+            let mut h = self
+                .cohort_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             h.upsert_joiner(
                 channel,
                 &group_name,
-                if cohort_id.is_empty() { None } else { Some(cohort_id.as_str()) },
+                if cohort_id.is_empty() {
+                    None
+                } else {
+                    Some(cohort_id.as_str())
+                },
                 &host_device,
                 room_id,
                 now,
@@ -347,12 +362,18 @@ impl AppState {
     }
     /// Cohort history (recent sessions) as a JSON array.
     pub fn cohort_history_json(&self) -> String {
-        self.cohort_history.lock().unwrap_or_else(|e| e.into_inner()).to_json()
+        self.cohort_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_json()
     }
     /// Clear the cohort history and persist the empty list.
     pub fn clear_cohort_history(&self) {
         let json = {
-            let mut h = self.cohort_history.lock().unwrap_or_else(|e| e.into_inner());
+            let mut h = self
+                .cohort_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             h.clear();
             h.to_json()
         };
@@ -748,7 +769,11 @@ fn cohort_history_path() -> std::path::PathBuf {
     let base = std::env::var("APPDATA") // Windows
         .ok()
         .or_else(|| std::env::var("XDG_DATA_HOME").ok()) // Linux
-        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.local/share", h)))
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| format!("{}/.local/share", h))
+        })
         .unwrap_or_else(|| ".".to_string());
     let dir = std::path::Path::new(&base).join("SassyTalkie");
     let _ = std::fs::create_dir_all(&dir);
