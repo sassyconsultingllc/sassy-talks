@@ -20,15 +20,17 @@ export function normalizeWakePlatform(platform) {
  * @param {object} env
  * @param {{ token: string, platform?: string }} presence
  * @param {string} roomId
+ * @param {{ emergency?: boolean }} [opts] emergency wakes alert instead of waking silently
  * @returns {Promise<{ ok: boolean, status: number, error: string|null, stale: boolean }>}
  */
-export async function routeWakePush(env, presence, roomId) {
+export async function routeWakePush(env, presence, roomId, opts = {}) {
   const token = presence?.token;
   const platform = normalizeWakePlatform(presence?.platform);
+  const emergency = opts.emergency === true;
   if (platform === "apns") {
-    return sendApnsWakePush(env, token, roomId);
+    return sendApnsWakePush(env, token, roomId, { emergency });
   }
-  return sendWakePush(env, token, roomId);
+  return sendWakePush(env, token, roomId, { emergency });
 }
 
 /** True when at least one wake transport has the secrets it needs. */

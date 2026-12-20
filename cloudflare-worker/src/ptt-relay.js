@@ -65,8 +65,34 @@ const PUSH_TRIGGER_FRAME_SHAPES = {
   0x15: [12, 13],
   0x17: [16],  // OP_WAKE         — [epoch:u64][senderTsMs:u64]
 };
+// Inner-opcode hints (authenticated-envelope byte 4) for distress beacons:
+// OP_EMERGENCY 0x1A and OP_MANDOWN 0x1D. OP_EMERGENCY_CLEAR (0x1E) is not a
+// distress signal and gets no priority.
+const EMERGENCY_HINTS = new Set([0x1a, 0x1d]);
+// Emergency frames bypass the per-socket token bucket, but at most one per
+// this interval per socket so the hint cannot be used to flood a room.
+const EMERGENCY_RATE_EXEMPT_MS = 500;
+// After an emergency frame, wake pushes in the room ignore the room budget
+// for this long. Beacons repeat every 5 s, so this stays armed while the
+// emergency is live and lapses a minute after stand-down.
+const EMERGENCY_WAKE_WINDOW_MS = 60_000;
+
+/**
+ * True for an authenticated control envelope whose (GCM-AAD-bound) hint says
+ * it carries an emergency / man-down beacon. The relay cannot verify the
+ * hint, so it only buys delivery priority (rate-limit exemption, wake budget
+ * bypass, alerting push), never authorization.
+ */
+export function looksLikeEmergency(bytes) {
+  if (bytes.length < 5 || bytes[0] !== 0x18) return false;
+  const payloadLen = bytes[1] | (bytes[2] << 8);
+  return bytes.length === 3 + payloadLen && payloadLen >= 30 &&
+    bytes[3] === 1 && EMERGENCY_HINTS.has(bytes[4]);
+}
+
 export function looksLikeTrigger(bytes) {
   if (bytes.length < 3) return false;
+  if (looksLikeEmergency(bytes)) return true;
   // Authenticated control envelope v1:
   // [0x18][len:u16][version=1][inner-opcode hint][nonce||ciphertext].
   // The hint is GCM AAD and receivers reject tampering. The blind relay cannot
@@ -491,7 +517,19 @@ export class PttRoom extends DurableObject {
         RATE_BURST_TOKENS,
         (rlSession.rateTokens ?? RATE_BURST_TOKENS) + (elapsedMs * MAX_MESSAGES_PER_SEC) / 1000,
       );
-      if (rlSession.rateTokens < 1) {
+      let emergencyExempt = false;
+      if (rlSession.rateTokens < 1 && typeof message !== "string") {
+        const view = message instanceof ArrayBuffer
+          ? new Uint8Array(message)
+          : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+        if (looksLikeEmergency(view) &&
+            now - (rlSession.lastEmergencyExemptMs || 0) >= EMERGENCY_RATE_EXEMPT_MS) {
+          // A distress beacon is never soft-dropped for rate.
+          rlSession.lastEmergencyExemptMs = now;
+          emergencyExempt = true;
+        }
+      }
+      if (rlSession.rateTokens < 1 && !emergencyExempt) {
         // Bucket empty: this sender has outrun the sustained rate for long
         // enough to spend its whole burst allowance. msgCount now counts
         // only over-limit frames in the current window.
@@ -505,7 +543,7 @@ export class PttRoom extends DurableObject {
         this.droppedRateLimited++;
         return; // soft-drop this frame; keep the socket
       }
-      rlSession.rateTokens -= 1;
+      if (!emergencyExempt) rlSession.rateTokens -= 1;
     }
 
     if (typeof message !== "string") {
@@ -609,6 +647,9 @@ export class PttRoom extends DurableObject {
       // payload length 12 (0x0C 0x00 LE) and total length 15. Both fit
       // within ~32 bytes — well clear of typical audio frame sizes.
       if (looksLikeTrigger(bytes)) {
+        if (looksLikeEmergency(bytes)) {
+          this.emergencyWakeUntilMs = Date.now() + EMERGENCY_WAKE_WINDOW_MS;
+        }
         this.ctx.waitUntil(this.firePushesForOfflinePeers(sockets));
       }
       return;
@@ -812,7 +853,10 @@ export class PttRoom extends DurableObject {
       this.fcmRoomWindowStartMs = winNow;
       this.fcmRoomPushCount = 0;
     }
-    if (this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) return; // budget exhausted this window
+    // An active emergency is never silenced by the room budget (D3); the
+    // per-peer cooldown still bounds pushes to one per peer per 10 s.
+    const emergency = winNow <= (this.emergencyWakeUntilMs || 0);
+    if (!emergency && this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) return; // budget exhausted this window
 
     // Build the set of currently-attached peerIds.
     // A socket we closed can linger in getWebSockets() until the peer
@@ -851,7 +895,7 @@ export class PttRoom extends DurableObject {
     for (const row of this.presenceCache.list) {
       const { peer, token, platform } = row;
       if (attached.has(peer)) continue; // peer is online — no push needed
-      if (this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) break; // room budget hit
+      if (!emergency && this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) break; // room budget hit
       const lastMs = this.lastFcmPushMs.get(peer) || 0;
       if (now - lastMs < FCM_PUSH_COOLDOWN_MS) continue; // cooled down
       this.lastFcmPushMs.set(peer, now);
@@ -861,7 +905,7 @@ export class PttRoom extends DurableObject {
       this.bufferUntilMs = now + BUFFER_TTL_MS;
 
       try {
-        const r = await routeWakePush(this.env, { token, platform }, this.roomId);
+        const r = await routeWakePush(this.env, { token, platform }, this.roomId, { emergency });
         if (!r.ok && r.stale) {
           // Provider said the token is dead; drop the presence row so we don't
           // keep trying. The app re-registers on next launch / token refresh.

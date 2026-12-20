@@ -68,8 +68,8 @@ class WalkieService : Service() {
     companion object {
         private const val TAG = "WalkieService"
         private const val CHANNEL_ID = "sassytalkie_radio"
-        private const val EMERGENCY_CHANNEL_ID = "sassytalkie_emergency"
-        private const val EMERGENCY_NOTIFICATION_TAG = "peer_emergency"
+        private const val EMERGENCY_CHANNEL_ID = EmergencyNotifications.CHANNEL_ID
+        private const val EMERGENCY_NOTIFICATION_TAG = EmergencyNotifications.TAG
         private const val NOTIFICATION_ID = 1
         const val ACTION_TOGGLE_PTT = "com.sassyconsulting.sassytalkie.action.TOGGLE_PTT"
         /** Sent by [SassyTalkFcmService] when an inbound wake push arrives. */
@@ -1238,6 +1238,8 @@ class WalkieService : Service() {
             var shown = emptySet<String>()
             coord.peerEmergencies.collect { active ->
                 val nm = getSystemService(NotificationManager::class.java) ?: return@collect
+                // The live per-sender alert supersedes the content-free FCM wake alert.
+                if (active.isNotEmpty()) nm.cancel(EmergencyNotifications.WAKE_ID)
                 for (sender in shown - active.keys) {
                     nm.cancel(EMERGENCY_NOTIFICATION_TAG, sender.hashCode())
                 }
@@ -1294,26 +1296,7 @@ class WalkieService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val emergency = NotificationChannel(
-                EMERGENCY_CHANNEL_ID,
-                "Emergencies from your team",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "SOS and man-down alerts from people on your channel"
-                setShowBadge(true)
-                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 600, 300, 600, 300, 600)
-                setSound(
-                    android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM),
-                    android.media.AudioAttributes.Builder()
-                        .setUsage(android.media.AudioAttributes.USAGE_ALARM)
-                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                setBypassDnd(true)
-            }
-            getSystemService(NotificationManager::class.java)?.createNotificationChannel(emergency)
+            EmergencyNotifications.ensureChannel(this)
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Sassy-Talk Radio",

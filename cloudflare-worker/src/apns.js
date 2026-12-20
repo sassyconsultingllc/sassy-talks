@@ -41,7 +41,7 @@ function useSandbox(env) {
   return s === "1" || s === "true" || s === "yes";
 }
 
-export async function sendApnsWakePush(env, token, roomId) {
+export async function sendApnsWakePush(env, token, roomId, opts = {}) {
   const missing = missingApnsSecrets(env);
   if (missing.length) {
     const reason = `APNs not configured: missing ${missing.join(", ")}`;
@@ -63,13 +63,25 @@ export async function sendApnsWakePush(env, token, roomId) {
   // Encoded so a malformed token cannot alter the request path.
   const url = `https://${host}/3/device/${encodeURIComponent(token)}`;
   const wakeTs = String(Date.now());
+  const emergency = opts.emergency === true;
+  // A background (content-available, priority 5) push is throttled or delayed
+  // at Apple's discretion. An emergency wake is a visible alert at priority
+  // 10 instead, with generic text: who and where stay in the sealed beacon.
   const payload = {
-    aps: { "content-available": 1 },
+    aps: emergency
+      ? {
+        "content-available": 1,
+        alert: { title: "Sassy-Talk emergency", body: "A teammate raised an emergency. Open to respond." },
+        sound: "default",
+        "interruption-level": "time-sensitive",
+      }
+      : { "content-available": 1 },
     kind: "wake",
     type: "wake",
     room: String(roomId),
     ts: wakeTs,
     sentAt: wakeTs,
+    ...(emergency ? { urgency: "emergency" } : {}),
   };
 
   let res;
@@ -79,8 +91,8 @@ export async function sendApnsWakePush(env, token, roomId) {
       headers: {
         authorization: `bearer ${jwt}`,
         "apns-topic": env.APNS_BUNDLE_ID.trim(),
-        "apns-push-type": "background",
-        "apns-priority": "5",
+        "apns-push-type": emergency ? "alert" : "background",
+        "apns-priority": emergency ? "10" : "5",
         "content-type": "application/json",
       },
       body: JSON.stringify(payload),

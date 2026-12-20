@@ -133,3 +133,53 @@ describe("dead-token classification", () => {
     expect(isApnsTokenDead(400, "DeviceTokenNotForTopic")).toBe(false); // bundle id wrong
   });
 });
+
+import { looksLikeEmergency, looksLikeTrigger } from "../src/ptt-relay.js";
+
+describe("emergency frame priority", () => {
+  const envelope = (hint, len = 40) => {
+    const b = new Uint8Array(3 + len);
+    b[0] = 0x18; b[1] = len & 0xff; b[2] = len >> 8; b[3] = 1; b[4] = hint;
+    return b;
+  };
+
+  it("recognises sealed SOS and man-down envelopes, not clears or audio", () => {
+    expect(looksLikeEmergency(envelope(0x1a))).toBe(true);
+    expect(looksLikeEmergency(envelope(0x1d))).toBe(true);
+    expect(looksLikeEmergency(envelope(0x1e))).toBe(false); // stand-down
+    expect(looksLikeEmergency(envelope(0x15))).toBe(false);
+    const truncated = envelope(0x1a).slice(0, 20);
+    expect(looksLikeEmergency(truncated)).toBe(false);
+  });
+
+  it("emergency envelopes trigger an offline wake", () => {
+    expect(looksLikeTrigger(envelope(0x1a))).toBe(true);
+  });
+
+  it("APNs emergency wakes are alerting at priority 10; routine wakes stay background", async () => {
+    const calls = [];
+    vi.stubGlobal("fetch", async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response("{}", { status: 200 });
+    });
+    const { privateKey } = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"],
+    );
+    const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey));
+    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...pkcs8))}\n-----END PRIVATE KEY-----\n`;
+    const env = { APNS_KEY_ID: "K1", APNS_TEAM_ID: "T1", APNS_PRIVATE_KEY: pem, APNS_BUNDLE_ID: "com.x.y" };
+
+    const routine = await sendApnsWakePush(env, "ab".repeat(32), "r1");
+    const sos = await sendApnsWakePush(env, "ab".repeat(32), "r1", { emergency: true });
+    expect(routine.ok).toBe(true);
+    expect(sos.ok).toBe(true);
+    expect(calls[0].init.headers["apns-push-type"]).toBe("background");
+    expect(calls[0].init.headers["apns-priority"]).toBe("5");
+    expect(calls[1].init.headers["apns-push-type"]).toBe("alert");
+    expect(calls[1].init.headers["apns-priority"]).toBe("10");
+    const body = JSON.parse(calls[1].init.body);
+    expect(body.aps.alert.title).toMatch(/emergency/i);
+    expect(body.urgency).toBe("emergency");
+    expect(JSON.stringify(body)).not.toMatch(/lat|lon|note/);
+  });
+});

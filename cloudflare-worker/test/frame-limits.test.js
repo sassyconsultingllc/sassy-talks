@@ -56,3 +56,33 @@ describe("markClosing", () => {
     expect(ws.att.peer).toBe("a");
   });
 });
+
+describe("emergency frames and the rate limiter", () => {
+  const sos = () => {
+    const b = new Uint8Array(43);
+    b[0] = 0x18; b[1] = 40; b[2] = 0; b[3] = 1; b[4] = 0x1a;
+    return b.buffer;
+  };
+  const audio = () => new Uint8Array(80).fill(7).buffer;
+
+  it("an SOS beacon is forwarded even when the sender's bucket is empty; audio is not", async () => {
+    const sender = sock({ peer: "a", lastSeenMs: Date.now(), rateTokens: 0, rateRefillMs: Date.now(), windowStartMs: Date.now(), msgCount: 0 });
+    const other = sock({ peer: "b", lastSeenMs: Date.now() });
+    const r = room([sender, other]);
+    r.sessions.set(sender, sender.att);
+    r.firePushesForOfflinePeers = async () => {};
+    r.bufferUntilMs = 0;
+    r.audioBuffer = [];
+
+    await r.webSocketMessage(sender, audio());
+    expect(other.sent.length).toBe(0); // soft-dropped for rate
+
+    await r.webSocketMessage(sender, sos());
+    expect(other.sent.length).toBe(1); // distress beacon still delivered
+    expect(r.emergencyWakeUntilMs).toBeGreaterThan(Date.now());
+
+    // The exemption is itself bounded: a second hint inside 500 ms is dropped.
+    await r.webSocketMessage(sender, sos());
+    expect(other.sent.length).toBe(1);
+  });
+});
