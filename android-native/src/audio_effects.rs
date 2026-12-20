@@ -15,6 +15,7 @@
 //! Effects stay alive (and held via `GlobalRef`) for the lifetime of the
 //! `AppliedEffects` value; drop it to release them.
 
+use crate::jni_util::JniClean;
 use jni::objects::GlobalRef;
 use log::{info, warn};
 
@@ -32,7 +33,14 @@ pub struct AppliedEffects {
 
 impl AppliedEffects {
     pub fn none() -> Self {
-        Self { _aec: None, _ns: None, _agc: None, aec_active: false, ns_active: false, agc_active: false }
+        Self {
+            _aec: None,
+            _ns: None,
+            _agc: None,
+            aec_active: false,
+            ns_active: false,
+            agc_active: false,
+        }
     }
 }
 
@@ -50,14 +58,32 @@ pub fn apply(session_id: i32, config: &EffectsConfig) -> AppliedEffects {
     };
 
     let aec = if config.enable_aec {
-        try_create_effect(&mut env, "android/media/audiofx/AcousticEchoCanceler", session_id)
-    } else { None };
+        try_create_effect(
+            &mut env,
+            "android/media/audiofx/AcousticEchoCanceler",
+            session_id,
+        )
+    } else {
+        None
+    };
     let ns = if config.enable_ns {
-        try_create_effect(&mut env, "android/media/audiofx/NoiseSuppressor", session_id)
-    } else { None };
+        try_create_effect(
+            &mut env,
+            "android/media/audiofx/NoiseSuppressor",
+            session_id,
+        )
+    } else {
+        None
+    };
     let agc = if config.enable_agc {
-        try_create_effect(&mut env, "android/media/audiofx/AutomaticGainControl", session_id)
-    } else { None };
+        try_create_effect(
+            &mut env,
+            "android/media/audiofx/AutomaticGainControl",
+            session_id,
+        )
+    } else {
+        None
+    };
 
     let applied = AppliedEffects {
         aec_active: aec.is_some(),
@@ -69,19 +95,31 @@ pub fn apply(session_id: i32, config: &EffectsConfig) -> AppliedEffects {
     };
     info!(
         "AudioEffects applied: AEC={} NS={} AGC={} (requested AEC={} NS={} AGC={})",
-        applied.aec_active, applied.ns_active, applied.agc_active,
-        config.enable_aec, config.enable_ns, config.enable_agc
+        applied.aec_active,
+        applied.ns_active,
+        applied.agc_active,
+        config.enable_aec,
+        config.enable_ns,
+        config.enable_agc
     );
     applied
 }
 
-fn try_create_effect(env: &mut jni::JNIEnv, class_name: &str, session_id: i32) -> Option<GlobalRef> {
+fn try_create_effect(
+    env: &mut jni::JNIEnv,
+    class_name: &str,
+    session_id: i32,
+) -> Option<GlobalRef> {
     use jni::objects::JValue;
 
-    let cls = env.find_class(class_name).ok()?;
+    let cls = env.find_class_clean(class_name).ok()?;
 
     // Static `isAvailable()` first — emulator and many OEM HALs return false.
-    let avail = env.call_static_method(&cls, "isAvailable", "()Z", &[]).ok()?.z().ok()?;
+    let avail = env
+        .call_static_clean(&cls, "isAvailable", "()Z", &[])
+        .ok()?
+        .z()
+        .ok()?;
     if !avail {
         warn!("AudioEffects: {} not available on this device", class_name);
         return None;
@@ -89,27 +127,47 @@ fn try_create_effect(env: &mut jni::JNIEnv, class_name: &str, session_id: i32) -
 
     // Static `create(int sessionId)` returns the subclass or null.
     let sig = match class_name {
-        "android/media/audiofx/AcousticEchoCanceler" => "(I)Landroid/media/audiofx/AcousticEchoCanceler;",
+        "android/media/audiofx/AcousticEchoCanceler" => {
+            "(I)Landroid/media/audiofx/AcousticEchoCanceler;"
+        }
         "android/media/audiofx/NoiseSuppressor" => "(I)Landroid/media/audiofx/NoiseSuppressor;",
-        "android/media/audiofx/AutomaticGainControl" => "(I)Landroid/media/audiofx/AutomaticGainControl;",
+        "android/media/audiofx/AutomaticGainControl" => {
+            "(I)Landroid/media/audiofx/AutomaticGainControl;"
+        }
         _ => return None,
     };
-    let obj = env.call_static_method(&cls, "create", sig, &[JValue::Int(session_id)]).ok()?.l().ok()?;
+    let obj = env
+        .call_static_clean(&cls, "create", sig, &[JValue::Int(session_id)])
+        .ok()?
+        .l()
+        .ok()?;
     if obj.is_null() {
-        warn!("AudioEffects: {}.create returned null for sessionId={}", class_name, session_id);
+        warn!(
+            "AudioEffects: {}.create returned null for sessionId={}",
+            class_name, session_id
+        );
         return None;
     }
 
     // setEnabled(true). The setter returns int (status), but we don't check
     // — the result of `isEnabled` is more reliable.
-    let _ = env.call_method(&obj, "setEnabled", "(Z)I", &[JValue::Bool(jni::sys::JNI_TRUE)]);
+    let _ = env.call_clean(
+        &obj,
+        "setEnabled",
+        "(Z)I",
+        &[JValue::Bool(jni::sys::JNI_TRUE)],
+    );
 
-    let enabled = env.call_method(&obj, "getEnabled", "()Z", &[])
+    let enabled = env
+        .call_clean(&obj, "getEnabled", "()Z", &[])
         .ok()
         .and_then(|v| v.z().ok())
         .unwrap_or(false);
     if !enabled {
-        warn!("AudioEffects: {} setEnabled stuck at false (driver may have rejected)", class_name);
+        warn!(
+            "AudioEffects: {} setEnabled stuck at false (driver may have rejected)",
+            class_name
+        );
         return None;
     }
 
@@ -344,8 +402,8 @@ impl NsState {
 
             // Smooth the observed power (recursive averaging).
             if self.warm {
-                self.power_smooth[k] = NS_POW_SMOOTH * self.power_smooth[k]
-                    + (1.0 - NS_POW_SMOOTH) * power;
+                self.power_smooth[k] =
+                    NS_POW_SMOOTH * self.power_smooth[k] + (1.0 - NS_POW_SMOOTH) * power;
             } else {
                 self.power_smooth[k] = power;
             }
@@ -464,7 +522,9 @@ pub fn denoise_frame(pcm: &mut [i16]) {
             }
             for _ in 0..NS_HOP {
                 let v = state.ola.pop_front().unwrap_or(0.0);
-                state.out_fifo.push_back(if v.is_finite() { v } else { 0.0 });
+                state
+                    .out_fifo
+                    .push_back(if v.is_finite() { v } else { 0.0 });
             }
             // Re-extend the accumulator tail with zeros for the next block's add.
             state.ola.extend(std::iter::repeat(0.0).take(NS_HOP));
@@ -581,7 +641,10 @@ mod ns_tests {
         }
         /// Uniform in [-1, 1).
         fn next_f(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
         }
     }
@@ -621,14 +684,27 @@ mod ns_tests {
         let peak = mag(bin);
         for k in 1..n / 2 {
             if k != bin {
-                assert!(mag(k) < peak * 0.01, "bin {} leaked: {} vs peak {}", k, mag(k), peak);
+                assert!(
+                    mag(k) < peak * 0.01,
+                    "bin {} leaked: {} vs peak {}",
+                    k,
+                    mag(k),
+                    peak
+                );
             }
         }
     }
 
     /// Build a 48 kHz tone frame (i16) of `freq` Hz at amplitude `amp` (0..1),
     /// optionally adding white noise of std `noise`.
-    fn tone_frame(freq: f32, amp: f32, noise: f32, n: usize, phase: usize, rng: &mut Lcg) -> Vec<i16> {
+    fn tone_frame(
+        freq: f32,
+        amp: f32,
+        noise: f32,
+        n: usize,
+        phase: usize,
+        rng: &mut Lcg,
+    ) -> Vec<i16> {
         let sr = 48000.0f32;
         (0..n)
             .map(|i| {
@@ -712,16 +788,24 @@ mod ns_tests {
         // Tone energy should be largely preserved.
         let tone_in = tone_energy(&clean_tone, freq);
         let tone_out = tone_energy(&last_clean, freq);
-        assert!(tone_out > tone_in * 0.25,
-            "tone fundamental over-suppressed: in={} out={}", tone_in, tone_out);
+        assert!(
+            tone_out > tone_in * 0.25,
+            "tone fundamental over-suppressed: in={} out={}",
+            tone_in,
+            tone_out
+        );
 
         // Noise-band energy (a band well away from the tone, e.g. ~5 kHz) must
         // drop relative to the noisy input.
         let off_freq = 5000.0f32;
         let noise_in = tone_energy(&noisy, off_freq);
         let noise_out = tone_energy(&last_clean, off_freq);
-        assert!(noise_out < noise_in,
-            "off-band noise not reduced: in={} out={}", noise_in, noise_out);
+        assert!(
+            noise_out < noise_in,
+            "off-band noise not reduced: in={} out={}",
+            noise_in,
+            noise_out
+        );
 
         set_noise_suppression_enabled(false);
     }

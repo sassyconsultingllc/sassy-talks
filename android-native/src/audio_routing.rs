@@ -13,6 +13,7 @@
 //! external accessory is present. Re-assert is a no-op when already on the
 //! desired sink so focus/packet events do not flap.
 
+use crate::jni_util::JniClean;
 use crate::lock_order::LockRecover;
 use jni::objects::{GlobalRef, JObject, JObjectArray, JValue};
 use jni::JNIEnv;
@@ -68,14 +69,31 @@ pub fn reassert() -> Result<(), String> {
     apply_route()
 }
 
+/// Run `f` inside a JNI local frame. These routines run on the RX thread,
+/// which stays attached and never returns to Java, so without a frame every
+/// AudioManager / AudioDeviceInfo[] / element ref they create would pile up
+/// until the local reference table overflows (NATIVE-006).
+fn in_local_frame<T>(
+    env: &mut JNIEnv,
+    f: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
+) -> Result<T, String> {
+    env.with_local_frame(64, |env| -> jni::errors::Result<Result<T, String>> {
+        Ok(f(env))
+    })
+    .map_err(|e| format!("local frame: {}", e))?
+}
+
 fn apply_route() -> Result<(), String> {
-    let force_speaker = desired_speaker();
     let vm = get_jvm()?;
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| format!("attach: {}", e))?;
+    in_local_frame(&mut env, apply_route_in)
+}
 
-    let am_ref = obtain_audio_manager(&mut env)?;
+fn apply_route_in(env: &mut JNIEnv) -> Result<(), String> {
+    let force_speaker = desired_speaker();
+    let am_ref = obtain_audio_manager(env)?;
 
     let first_engage = ROUTER
         .lock()
@@ -85,7 +103,7 @@ fn apply_route() -> Result<(), String> {
         .unwrap_or(true);
 
     let saved_mode = if first_engage {
-        env.call_method(am_ref.as_obj(), "getMode", "()I", &[])
+        env.call_clean(am_ref.as_obj(), "getMode", "()I", &[])
             .map_err(|e| format!("getMode: {}", e))?
             .i()
             .map_err(|e| format!("getMode.i: {}", e))?
@@ -93,7 +111,7 @@ fn apply_route() -> Result<(), String> {
         0
     };
     let saved_speaker = if first_engage {
-        env.call_method(am_ref.as_obj(), "isSpeakerphoneOn", "()Z", &[])
+        env.call_clean(am_ref.as_obj(), "isSpeakerphoneOn", "()Z", &[])
             .map_err(|e| format!("isSpeakerphoneOn: {}", e))?
             .z()
             .unwrap_or(false)
@@ -101,8 +119,8 @@ fn apply_route() -> Result<(), String> {
         false
     };
 
-    let sdk = sdk_int(&mut env).unwrap_or(0);
-    set_mode_in_communication(&mut env, am_ref.as_obj())?;
+    let sdk = sdk_int(env).unwrap_or(0);
+    set_mode_in_communication(env, am_ref.as_obj())?;
 
     // Record the saved state as soon as the mode has changed. If a later
     // routing call fails, release() can still restore the phone's mode.
@@ -116,25 +134,25 @@ fn apply_route() -> Result<(), String> {
         });
     }
 
-    let types = collect_output_types(&mut env, am_ref.as_obj()).unwrap_or_default();
+    let types = collect_output_types(env, am_ref.as_obj()).unwrap_or_default();
     let target = audio_route_policy::resolve(force_speaker, &types);
-    let current = current_output_type(&mut env, am_ref.as_obj(), sdk);
+    let current = current_output_type(env, am_ref.as_obj(), sdk);
 
     if audio_route_policy::should_apply(target, current) {
         match target {
             Target::Loudspeaker => {
-                apply_builtin(&mut env, am_ref.as_obj(), sdk, true)?;
+                apply_builtin(env, am_ref.as_obj(), sdk, true)?;
                 info!("audio_routing: RX → loudspeaker (sdk={})", sdk);
             }
             Target::Earpiece => {
-                apply_builtin(&mut env, am_ref.as_obj(), sdk, false)?;
+                apply_builtin(env, am_ref.as_obj(), sdk, false)?;
                 info!(
                     "audio_routing: RX → earpiece (user preference, sdk={})",
                     sdk
                 );
             }
             Target::External => {
-                clear_forced_builtin(&mut env, am_ref.as_obj(), sdk);
+                clear_forced_builtin(env, am_ref.as_obj(), sdk);
                 info!("audio_routing: RX → external accessory (left in place)");
             }
         }
@@ -153,20 +171,24 @@ pub fn pin_track(track: &JObject) -> Result<(), String> {
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| format!("attach: {}", e))?;
-    let am_ref = obtain_audio_manager(&mut env)?;
-    let types = collect_output_types(&mut env, am_ref.as_obj()).unwrap_or_default();
+    in_local_frame(&mut env, |env| pin_track_in(env, track))
+}
+
+fn pin_track_in(env: &mut JNIEnv, track: &JObject) -> Result<(), String> {
+    let am_ref = obtain_audio_manager(env)?;
+    let types = collect_output_types(env, am_ref.as_obj()).unwrap_or_default();
     let target = audio_route_policy::resolve(desired_speaker(), &types);
     match target {
         Target::Loudspeaker => {
             if let Some(dev) = find_output_device(
-                &mut env,
+                env,
                 am_ref.as_obj(),
                 &[
                     audio_route_policy::TYPE_BUILTIN_SPEAKER,
                     audio_route_policy::TYPE_BUILTIN_SPEAKER_SAFE,
                 ],
             ) {
-                let _ = env.call_method(
+                let _ = env.call_clean(
                     track,
                     "setPreferredDevice",
                     "(Landroid/media/AudioDeviceInfo;)Z",
@@ -176,11 +198,11 @@ pub fn pin_track(track: &JObject) -> Result<(), String> {
         }
         Target::Earpiece => {
             if let Some(dev) = find_output_device(
-                &mut env,
+                env,
                 am_ref.as_obj(),
                 &[audio_route_policy::TYPE_BUILTIN_EARPIECE],
             ) {
-                let _ = env.call_method(
+                let _ = env.call_clean(
                     track,
                     "setPreferredDevice",
                     "(Landroid/media/AudioDeviceInfo;)Z",
@@ -190,7 +212,7 @@ pub fn pin_track(track: &JObject) -> Result<(), String> {
         }
         Target::External => {
             let null_dev = JObject::null();
-            let _ = env.call_method(
+            let _ = env.call_clean(
                 track,
                 "setPreferredDevice",
                 "(Landroid/media/AudioDeviceInfo;)Z",
@@ -216,7 +238,7 @@ pub fn release() {
         Err(_) => return,
     };
 
-    if let Err(e) = env.call_method(
+    if let Err(e) = env.call_clean(
         state.am.as_obj(),
         "setMode",
         "(I)V",
@@ -226,9 +248,9 @@ pub fn release() {
     }
     let sdk = sdk_int(&mut env).unwrap_or(0);
     if sdk >= 31 {
-        let _ = env.call_method(state.am.as_obj(), "clearCommunicationDevice", "()V", &[]);
+        let _ = env.call_clean(state.am.as_obj(), "clearCommunicationDevice", "()V", &[]);
     }
-    if let Err(e) = env.call_method(
+    if let Err(e) = env.call_clean(
         state.am.as_obj(),
         "setSpeakerphoneOn",
         "(Z)V",
@@ -264,7 +286,7 @@ fn obtain_audio_manager(env: &mut JNIEnv) -> Result<GlobalRef, String> {
         .new_string("audio")
         .map_err(|e| format!("new_string audio: {}", e))?;
     let am_obj = env
-        .call_method(
+        .call_clean(
             ctx_ref.as_obj(),
             "getSystemService",
             "(Ljava/lang/String;)Ljava/lang/Object;",
@@ -282,7 +304,7 @@ fn obtain_audio_manager(env: &mut JNIEnv) -> Result<GlobalRef, String> {
 
 fn sdk_int(env: &mut JNIEnv) -> Result<i32, String> {
     let cls = env
-        .find_class("android/os/Build$VERSION")
+        .find_class_clean("android/os/Build$VERSION")
         .map_err(|e| format!("Build.VERSION: {}", e))?;
     env.get_static_field(&cls, "SDK_INT", "I")
         .map_err(|e| format!("SDK_INT: {}", e))?
@@ -292,14 +314,14 @@ fn sdk_int(env: &mut JNIEnv) -> Result<i32, String> {
 
 fn set_mode_in_communication(env: &mut JNIEnv, am: &JObject) -> Result<(), String> {
     let am_class = env
-        .find_class("android/media/AudioManager")
+        .find_class_clean("android/media/AudioManager")
         .map_err(|e| format!("find_class AudioManager: {}", e))?;
     let mode_in_comm = env
         .get_static_field(&am_class, "MODE_IN_COMMUNICATION", "I")
         .map_err(|e| format!("MODE_IN_COMMUNICATION: {}", e))?
         .i()
         .map_err(|e| format!("MODE_IN_COMMUNICATION.i: {}", e))?;
-    env.call_method(am, "setMode", "(I)V", &[JValue::Int(mode_in_comm)])
+    env.call_clean(am, "setMode", "(I)V", &[JValue::Int(mode_in_comm)])
         .map_err(|e| format!("setMode: {}", e))?;
     Ok(())
 }
@@ -307,7 +329,7 @@ fn set_mode_in_communication(env: &mut JNIEnv, am: &JObject) -> Result<(), Strin
 fn collect_output_types(env: &mut JNIEnv, am: &JObject) -> Result<Vec<i32>, String> {
     // AudioManager.GET_DEVICES_OUTPUTS = 2 (API 23+)
     let arr_obj = env
-        .call_method(
+        .call_clean(
             am,
             "getDevices",
             "(I)[Landroid/media/AudioDeviceInfo;",
@@ -332,7 +354,7 @@ fn collect_output_types(env: &mut JNIEnv, am: &JObject) -> Result<Vec<i32>, Stri
             continue;
         }
         let t = env
-            .call_method(&dev, "getType", "()I", &[])
+            .call_clean(&dev, "getType", "()I", &[])
             .map_err(|e| format!("getType: {}", e))?
             .i()
             .unwrap_or(0);
@@ -344,7 +366,7 @@ fn collect_output_types(env: &mut JNIEnv, am: &JObject) -> Result<Vec<i32>, Stri
 fn current_output_type(env: &mut JNIEnv, am: &JObject, sdk: i32) -> Option<i32> {
     if sdk >= 31 {
         let dev = env
-            .call_method(
+            .call_clean(
                 am,
                 "getCommunicationDevice",
                 "()Landroid/media/AudioDeviceInfo;",
@@ -356,10 +378,10 @@ fn current_output_type(env: &mut JNIEnv, am: &JObject, sdk: i32) -> Option<i32> 
         if dev.is_null() {
             return None;
         }
-        return env.call_method(&dev, "getType", "()I", &[]).ok()?.i().ok();
+        return env.call_clean(&dev, "getType", "()I", &[]).ok()?.i().ok();
     }
     let speaker_on = env
-        .call_method(am, "isSpeakerphoneOn", "()Z", &[])
+        .call_clean(am, "isSpeakerphoneOn", "()Z", &[])
         .ok()?
         .z()
         .ok()?;
@@ -376,7 +398,7 @@ fn find_output_device<'a>(
     wanted: &[i32],
 ) -> Option<JObject<'a>> {
     let arr_obj = env
-        .call_method(
+        .call_clean(
             am,
             "getDevices",
             "(I)[Landroid/media/AudioDeviceInfo;",
@@ -395,11 +417,7 @@ fn find_output_device<'a>(
         if dev.is_null() {
             continue;
         }
-        let t = env
-            .call_method(&dev, "getType", "()I", &[])
-            .ok()?
-            .i()
-            .ok()?;
+        let t = env.call_clean(&dev, "getType", "()I", &[]).ok()?.i().ok()?;
         if wanted.contains(&t) {
             return Some(dev);
         }
@@ -421,7 +439,7 @@ fn apply_builtin(env: &mut JNIEnv, am: &JObject, sdk: i32, speaker: bool) -> Res
             ]
         };
         if let Some(dev) = find_output_device(env, am, &wanted) {
-            let ok = env.call_method(
+            let ok = env.call_clean(
                 am,
                 "setCommunicationDevice",
                 "(Landroid/media/AudioDeviceInfo;)Z",
@@ -449,7 +467,7 @@ fn apply_builtin(env: &mut JNIEnv, am: &JObject, sdk: i32, speaker: bool) -> Res
 }
 
 fn set_speakerphone(env: &mut JNIEnv, am: &JObject, on: bool) -> Result<(), String> {
-    env.call_method(
+    env.call_clean(
         am,
         "setSpeakerphoneOn",
         "(Z)V",
@@ -465,7 +483,7 @@ fn set_speakerphone(env: &mut JNIEnv, am: &JObject, on: bool) -> Result<(), Stri
 
 fn clear_forced_builtin(env: &mut JNIEnv, am: &JObject, sdk: i32) {
     if sdk >= 31 {
-        if let Err(e) = env.call_method(am, "clearCommunicationDevice", "()V", &[]) {
+        if let Err(e) = env.call_clean(am, "clearCommunicationDevice", "()V", &[]) {
             warn!("audio_routing: clearCommunicationDevice: {}", e);
         }
     }
