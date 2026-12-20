@@ -3886,7 +3886,9 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         .map(|sm| sm.get_device_name())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_string());
-    guard.emergency = EmergencyState::new(sender);
+    // rename, not a fresh controller: a re-press mid-incident must keep the
+    // stamp high-water mark so the eventual clear is not refused as stale.
+    guard.emergency.rename(sender);
 
     let frame = guard
         .emergency

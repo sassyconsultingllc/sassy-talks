@@ -355,6 +355,12 @@ pub struct EmergencyState {
     /// `Some` while an emergency is active — holds the signal we keep
     /// re-broadcasting and the `now_ms` of the last beacon we emitted.
     active: Option<ActiveBeacon>,
+    /// Highest beacon stamp sent for the current incident. Receivers keep the
+    /// highest stamp they saw and refuse a stand-down older than it, so the
+    /// clear is stamped at least this high even if the clock stepped back
+    /// mid-SOS. Beacons themselves keep the live clock, so a clock that was
+    /// fast and then corrected is accepted again at once.
+    max_stamp_sent_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -370,6 +376,7 @@ impl EmergencyState {
             sender_id: sender_id.into(),
             interval_ms: DEFAULT_BEACON_INTERVAL_MS,
             active: None,
+            max_stamp_sent_ms: 0,
         }
     }
 
@@ -380,6 +387,7 @@ impl EmergencyState {
             sender_id: sender_id.into(),
             interval_ms: interval_ms.max(1),
             active: None,
+            max_stamp_sent_ms: 0,
         }
     }
 
@@ -413,6 +421,7 @@ impl EmergencyState {
     ) -> Vec<u8> {
         let signal = EmergencySignal::new(self.sender_id.clone(), kind, now_ms, coord, note);
         let frame = signal.encode();
+        self.max_stamp_sent_ms = self.max_stamp_sent_ms.max(now_ms);
         self.active = Some(ActiveBeacon {
             signal,
             last_beacon_ms: now_ms,
@@ -438,10 +447,8 @@ impl EmergencyState {
             return None;
         }
         active.last_beacon_ms = now_ms;
-        // Never stamp backwards: receivers keep the highest beacon stamp and
-        // refuse a stand-down older than it, so a clock stepped back mid-SOS
-        // (NITZ/NTP) must not leave the clear looking stale.
-        active.signal.timestamp_ms = active.signal.timestamp_ms.max(now_ms);
+        active.signal.timestamp_ms = now_ms;
+        self.max_stamp_sent_ms = self.max_stamp_sent_ms.max(now_ms);
         Some(active.signal.encode())
     }
 
@@ -449,6 +456,12 @@ impl EmergencyState {
     /// re-encoded frame. Used when a beacon can no longer be sealed (session
     /// key gone mid-emergency): the distress call keeps going out, but never
     /// with a location or free text in the clear. `None` when inactive.
+    /// Re-target the controller at a new display name, keeping the current
+    /// incident's stamp high-water mark (re-activation mid-incident).
+    pub fn rename(&mut self, sender_id: impl Into<String>) {
+        self.sender_id = sender_id.into();
+    }
+
     pub fn redact_private(&mut self) -> Option<Vec<u8>> {
         let active = self.active.as_mut()?;
         active.signal.coord = None;
@@ -460,8 +473,9 @@ impl EmergencyState {
     /// ([`OP_EMERGENCY_CLEAR`]) to broadcast once, or `None` if nothing was
     /// active.
     pub fn clear(&mut self, now_ms: u64) -> Option<Vec<u8>> {
-        if let Some(active) = self.active.take() {
-            let stamp = now_ms.max(active.signal.timestamp_ms);
+        if self.active.take().is_some() {
+            let stamp = now_ms.max(self.max_stamp_sent_ms);
+            self.max_stamp_sent_ms = 0;
             Some(EmergencyClear::new(self.sender_id.clone(), stamp).encode())
         } else {
             None
@@ -1039,5 +1053,34 @@ mod tests {
         let tlv = protocol::parse_tlv(&frame).unwrap();
         let clear = EmergencyClear::decode(tlv.payload).unwrap();
         assert!(clear.timestamp_ms >= 1_010_000);
+    }
+
+    #[test]
+    fn fast_clock_corrected_mid_sos_beacons_follow_the_live_clock() {
+        let mut st = EmergencyState::new("a");
+        let fast = 1_000_000 + 2 * 3_600_000;
+        st.activate(fast);
+        let frame = st.tick(1_000_000).or_else(|| st.tick(1_006_000)).unwrap();
+        let tlv = protocol::parse_tlv(&frame).unwrap();
+        let sig = EmergencySignal::decode(tlv.payload).unwrap();
+        assert_eq!(sig.timestamp_ms, 1_006_000);
+        // ...but the clear is still not older than anything sent.
+        let clear = st.clear(1_007_000).unwrap();
+        let tlv = protocol::parse_tlv(&clear).unwrap();
+        assert_eq!(
+            EmergencyClear::decode(tlv.payload).unwrap().timestamp_ms,
+            fast
+        );
+    }
+
+    #[test]
+    fn re_activation_mid_incident_keeps_the_clear_high_enough() {
+        let mut st = EmergencyState::new("a");
+        st.activate(2_000_000);
+        st.rename("b");
+        st.activate(1_000_000); // clock stepped back, user pressed SOS again
+        let clear = st.clear(1_000_500).unwrap();
+        let tlv = protocol::parse_tlv(&clear).unwrap();
+        assert!(EmergencyClear::decode(tlv.payload).unwrap().timestamp_ms >= 2_000_000);
     }
 }
