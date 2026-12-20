@@ -9,11 +9,11 @@
 Sassy-Talk: Encrypted Walkie-Talkie
 
 ## Short Description (80 chars max)
-Encrypted push-to-talk walkie-talkie over local WiFi. No servers. No accounts.
+Encrypted push-to-talk walkie-talkie over Bluetooth, Wi-Fi or cellular. No accounts.
 
 ## Full Description (4000 chars max)
 
-Sassy-Talk is a secure push-to-talk walkie-talkie app that works over your local WiFi network. All voice communication is encrypted with AES-256-GCM -- the same encryption standard used by the military. No internet connection, servers, or accounts required.
+Sassy-Talk is a secure push-to-talk walkie-talkie for teams and families. It talks directly over Bluetooth and Wi-Fi when you are close, and through an encrypted relay over cellular when you are not. All voice is end-to-end encrypted with AES-256-GCM; the relay forwards ciphertext it cannot read. No accounts required.
 
 FEATURES:
 
@@ -24,8 +24,8 @@ FEATURES:
 - WiFi Multicast: Works across Android, iOS, and Windows on the same WiFi network
 - Bluetooth Fallback: Legacy Bluetooth RFCOMM support when WiFi is unavailable
 - QR Code Key Exchange: Secure key pairing via QR code scan -- no passwords to remember
-- Zero Data Collection: No accounts, no analytics, no telemetry, no tracking
-- No Internet Required: Everything stays on your local network
+- No accounts, no analytics, no ads, no tracking SDKs
+- Works without internet on Bluetooth and local Wi-Fi; cellular relay when you need range
 - Built in Rust: Memory-safe native code for reliability and performance
 
 HOW IT WORKS:
@@ -46,7 +46,7 @@ PERFECT FOR:
 
 PRIVACY:
 
-Sassy-Talk has no accounts, no registration, and no analytics. Your voice is end-to-end encrypted (AES-256-GCM) and we are never able to listen to it. On local transports (Bluetooth, Wi-Fi) your audio never leaves your local network. When you choose the internet relay to reach peers across networks, audio is forwarded as end-to-end-encrypted ciphertext through a blind relay that cannot decrypt it and stores no audio. Encryption keys are exchanged directly between devices via QR code and are never transmitted to any server. See our full privacy policy at https://sassyconsultingllc.com/privacy-policy.html
+Sassy-Talk has no accounts, no registration, and no analytics. Your voice is end-to-end encrypted (AES-256-GCM) and we are never able to listen to it. On local transports (Bluetooth, Wi-Fi) your audio never leaves your local network. When you choose the internet relay to reach peers across networks, audio is forwarded as end-to-end-encrypted ciphertext through a blind relay that cannot decrypt it and stores no audio. Encryption keys are exchanged directly between devices via QR code and are never transmitted to any server. Push wake-ups for sleeping phones go through Google Firebase Cloud Messaging. See our full privacy policy at https://sassyconsultingllc.com/privacy/sassytalk/
 
 TECHNICAL SPECS:
 
@@ -66,7 +66,7 @@ Communication
 Everyone
 
 ## Tags/Keywords
-walkie-talkie, push-to-talk, PTT, encrypted, AES-256, secure communication, offline, local WiFi, no internet, privacy, encryption, two-way radio
+walkie-talkie, push-to-talk, PTT, encrypted, AES-256, secure communication, offline, local WiFi, privacy, encryption, two-way radio
 
 ## Contact Email
 info@sassyconsultingllc.com

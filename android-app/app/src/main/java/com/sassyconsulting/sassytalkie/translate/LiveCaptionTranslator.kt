@@ -73,6 +73,20 @@ class LiveCaptionTranslator(
         private const val RESTART_MAX_MS = 5_000L
         private const val MIC_BUSY_RETRY_MS = 700L
         private const val MAX_CONSECUTIVE_EMPTY = 8
+
+        /**
+         * True only when the platform guarantees on-device recognition
+         * (API 31+). EXTRA_PREFER_OFFLINE on the default recognizer is a hint
+         * that the speech service may ignore and stream audio to its servers,
+         * so the UI must not say "offline" unless this is true.
+         */
+        fun onDeviceRecognitionAvailable(context: Context): Boolean =
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                try {
+                    SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+                } catch (_: Throwable) {
+                    false
+                }
     }
 
     /** Recognition / pipeline status for the UI. */
@@ -218,7 +232,16 @@ class LiveCaptionTranslator(
 
     private fun obtainRecognizer(): SpeechRecognizer {
         recognizer?.let { return it }
-        val rec = SpeechRecognizer.createSpeechRecognizer(appContext)
+        // Prefer the guaranteed on-device recognizer; fall back to the default
+        // (possibly server-backed) one only where none exists. The privacy
+        // policy and the status line both say which is in use.
+        val rec = if (onDeviceRecognitionAvailable(appContext) &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+        ) {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(appContext)
+        }
         rec.setRecognitionListener(listener)
         recognizer = rec
         return rec

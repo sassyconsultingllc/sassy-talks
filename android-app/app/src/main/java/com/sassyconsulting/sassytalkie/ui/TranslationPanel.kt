@@ -117,7 +117,7 @@ fun TranslationPanel(
 
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Captions your speech on-device and translates it on the radio screen. Pauses while you transmit (mic is for PTT). Speak while idle to build a caption; with Speak translation on, the translation is read back after you release PTT.",
+                text = "Captions your speech (on-device where your phone supports it, otherwise through its speech service) and translates it on the device. Pauses while you transmit (mic is for PTT). Speak while idle to build a caption; with Speak translation on, the translation is read back after you release PTT.",
                 fontSize = 11.sp,
                 color = TextMuted,
             )
@@ -635,6 +635,8 @@ private fun StatusLine(
     sourceLabel: String = "",
     targetLabel: String = "",
 ) {
+    val context = LocalContext.current
+    val onDevice = remember { LiveCaptionTranslator.onDeviceRecognitionAvailable(context) }
     val downloadLine = if (sourceLabel.isNotEmpty() && targetLabel.isNotEmpty()) {
         "Downloading $sourceLabel → $targetLabel model (~30 MB)…"
     } else {
@@ -663,7 +665,11 @@ private fun StatusLine(
                 "Model download failed — check network and retry" to StatusDisconnected
             }
         status == LiveCaptionTranslator.Status.LISTENING ->
-            "Listening (offline) — captions also show on the radio screen" to StatusConnected
+            if (onDevice) {
+                "Listening (on-device) — captions also show on the radio screen" to StatusConnected
+            } else {
+                "Listening via your phone's speech service — captions also show on the radio screen" to StatusConnected
+            }
         status == LiveCaptionTranslator.Status.IDLE && enabled && !pausedForPtt ->
             if (sourceLabel.isNotEmpty() && targetLabel.isNotEmpty()) {
                 "Quiet · $sourceLabel → $targetLabel" to TextGray

@@ -1,35 +1,41 @@
-Play Console Data Safety suggested entries:
+Play Console Data safety answers for Sassy-Talk (Android), version 3.2.18 and later.
+Source of truth: PRIVACY_POLICY.md (v3.0.0). Re-check both whenever a data flow changes.
 
-1) Data types collected
-- Audio (voice): Transmitted (encrypted) when user selects "Cellular Relay". Purpose: App functionality (real-time communication). Storage: No (relay forwards encrypted frames only). Encryption: AES-256-GCM on-device; TLS to server.
-- User-provided contact info: Name, email, message (if user submits contact form). Purpose: Customer support. Storage: Yes (email provider/DB). Shared with: Email delivery provider.
-- Diagnostics/Connection metadata: Masked/hashed IP, country, connectivity metrics (only when diagnostic endpoint used). Purpose: Debugging/analytics. Storage: Possibly (hashed), retention limited.
-- Financial info: Payments handled by Stripe (third-party). The app does NOT collect raw card numbers.
+Does the app collect or share any of the required user data types? Yes.
+Is all user data encrypted in transit? Yes (TLS to every server; voice is also end-to-end encrypted).
+Do you provide a way for users to request that their data is deleted? Yes: email info@sassyconsultingllc.com; leaving a session deletes its push registration.
 
-2) Data usage purposes
-- App functionality: Encrypted voice forwarding for relay.
-- Analytics/Diagnostics: Connection analysis (optional/minimal).
-- Contact: Responding to user messages.
-- Payments: Stripe checkout.
+Data types to declare as COLLECTED (not shared, not sold):
 
-3) Data retention
-- Encrypted audio frames: Not stored by default; transient.
-- Contact form & diagnostics: May be stored for support; retention policy should be documented on backend.
-- Payments: Managed by Stripe per their policy.
+1. Device or other IDs
+   - What: Firebase Cloud Messaging push token; random per-install peer identifier; hashed device identifier for direct/promo licenses.
+   - Purpose: App functionality (waking a sleeping phone; enforcing a license's device limit). Fraud prevention, security and compliance (license device limit).
+   - Required or optional: Required for the relay wake feature; license id only when activating a direct/promo license.
+   - Processed ephemerally: No (push token kept up to 30 days in Cloudflare KV).
 
-4) Third parties
-- Cloudflare (Durable Objects, R2) — relay and optional downloads.
-- Stripe — payment processing.
-- Email delivery provider — contact messages.
+2. Personal info > Email address
+   - What: Purchase email attached to a direct-download license key.
+   - Purpose: App functionality (license verification), Account management.
+   - Optional: Only for direct-download licenses. Play-billed users never provide it.
 
-5) Security
-- Audio encryption: AES-256-GCM on-device.
-- Transport: HTTPS/TLS for server endpoints.
+3. App info and performance > Other app performance data
+   - What: App version and device model name sent with license or promo activation.
+   - Purpose: App functionality (license support).
+   - Optional.
 
-6) Answers for Play Console fields (copy/paste guidance)
-- "Is data collected?" — Yes (audio when using Cellular Relay; contact form when submitted; diagnostics optional).
-- "Is data shared?" — Yes (Cloudflare for relay, Stripe for payments, email provider for contact messages).
-- "Is data encrypted in transit?" — Yes (AES-256-GCM for audio; TLS for server comms).
-- "Does the app allow users to request deletion?" — Contact form data and diagnostics: contact support@ (or provide backend deletion flow). Encrypted audio: not stored, uninstall removes local data.
+4. Financial info > Purchase history
+   - Only if you choose to declare it: Play Billing is handled by Google and the app reads entitlement status only. Google's own disclosure covers the purchase; no purchase data is sent to our servers from the Play version.
 
-Notes: If you want to present the app as strictly P2P, build with `ENABLE_CELLULAR_RELAY=false` and remove/disable any server-backed features; otherwise disclose the relay and third parties as above.
+NOT declared, with reason:
+- Audio (voice): end-to-end encrypted between session members; the relay cannot read it (Play's end-to-end encryption exemption). Relay memory holds ciphertext for at most about 30 s to let a waking phone catch up.
+- Speech-to-text captions: off by default. Where on-device recognition exists the app uses it; otherwise the device's speech service (provided by Google) processes the audio under its own disclosure. Disclosed in the privacy policy.
+- Location: not collected (Android 11 and earlier require the location permission for Bluetooth scanning; the app does not read location).
+- Contacts, photos, files, messages, web history, health, calendar: not accessed.
+- Analytics, advertising, crash reporting: no SDKs of these kinds.
+
+Third parties that receive data (all as service providers, not sharing under Play's definition):
+- Cloudflare: relay, KV, D1.
+- Google Firebase Cloud Messaging: push token, room id, emergency flag.
+- Google ML Kit: on-device QR scan; translation models downloaded from Google.
+
+Security practices to tick: data encrypted in transit; users can request deletion.

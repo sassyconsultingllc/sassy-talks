@@ -9,7 +9,7 @@
 SassyTalk
 
 ## Short Description (80 chars max)
-Encrypted push-to-talk walkie-talkie. No accounts. No servers storing your voice.
+Encrypted push-to-talk walkie-talkie. No accounts. No server can hear you.
 
 ## Full Description (4000 chars max)
 
