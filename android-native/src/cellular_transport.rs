@@ -523,7 +523,14 @@ impl CellularTransport {
                 CellularState::Connected => "connected",
                 CellularState::Error => "error",
             },
-            self.room_id,
+            // Redacted: the full room id is the relay join capability and this
+            // JSON reaches exported diagnostics. Restrict to a safe charset so
+            // a QR-supplied id can never break or inject into the JSON.
+            self.room_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(8)
+                .collect::<String>(),
             self.packets_queued,
             self.packets_sent,
             self.packets_send_failed,

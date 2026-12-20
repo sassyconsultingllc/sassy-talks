@@ -83,6 +83,15 @@ const EMERGENCY_WAKE_WINDOW_MS = 60_000;
  * hint, so it only buys delivery priority (rate-limit exemption, wake budget
  * bypass, alerting push), never authorization.
  */
+/**
+ * Room ids are the relay's join capability; peer ids address push wakes.
+ * Persisted logs get an 8-character prefix only, enough to correlate.
+ */
+export function logId(id) {
+  const s = String(id ?? "");
+  return s.length > 8 ? `${s.slice(0, 8)}…` : s;
+}
+
 export function looksLikeEmergency(bytes) {
   if (bytes.length < 5 || bytes[0] !== 0x18) return false;
   const payloadLen = bytes[1] | (bytes[2] << 8);
@@ -912,12 +921,12 @@ export class PttRoom extends DurableObject {
           await dropPresence(this.env, this.roomId, peer);
           // Also drop from cache so this iteration doesn't try again.
           this.presenceCache.list = this.presenceCache.list.filter((p) => p.peer !== peer);
-          console.warn(`wake token stale (${platform || "fcm"}), dropped presence: room=${this.roomId} peer=${peer}`);
+          console.warn(`wake token stale (${platform || "fcm"}), dropped presence: room=${logId(this.roomId)} peer=${logId(peer)}`);
         } else if (!r.ok) {
-          console.warn(`wake push failed (${platform || "fcm"}) status=${r.status} room=${this.roomId} peer=${peer}: ${r.error}`);
+          console.warn(`wake push failed (${platform || "fcm"}) status=${r.status} room=${logId(this.roomId)} peer=${logId(peer)}: ${r.error}`);
         }
       } catch (e) {
-        console.error(`wake push exception room=${this.roomId} peer=${peer}: ${e.message}`);
+        console.error(`wake push exception room=${logId(this.roomId)} peer=${logId(peer)}: ${e.message}`);
       }
     }
   }

@@ -1900,9 +1900,10 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
             if !imported_sid.is_empty() {
                 if let Some(ref sm) = guard.state_machine {
                     sm.set_cellular_room(imported_sid.clone());
+                    // The room id is the relay join capability: never log it.
                     info!(
-                        "JNI: Cellular room synced to imported session_id {}",
-                        imported_sid
+                        "JNI: Cellular room synced to imported session_id ({} chars)",
+                        imported_sid.len()
                     );
                 }
             }
