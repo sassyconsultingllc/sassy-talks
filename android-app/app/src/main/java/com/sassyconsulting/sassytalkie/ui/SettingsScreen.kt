@@ -879,7 +879,9 @@ fun SettingsScreen(
  *   - relay probe result (one-shot)
  *
  * NOT included by design: any session keys, encrypted blobs, or peer-identifying
- * tokens. The dump is safe to paste into a support thread.
+ * tokens. Relay room and session ids are cut to their first 8 characters
+ * (the full id is the relay join capability). The dump is safe to paste into
+ * a support thread.
  */
 @Composable
 private fun DiagnosticInfoDialog(
