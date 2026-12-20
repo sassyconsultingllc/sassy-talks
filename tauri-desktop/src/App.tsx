@@ -264,25 +264,42 @@ export default function App() {
   // Walkie Functions
   // ============================================================================
 
+  // PTT intent lives in refs, not React state: state only flips after the
+  // start_transmit promise resolves (floor claim + audio init), so a release
+  // that arrived earlier used to be ignored and the mic stayed hot until the
+  // 60 s ceiling. Release is always honoured, including mid-start.
+  const pttPressedRef = useRef(false);
+  const txStartingRef = useRef(false);
+  const txActiveRef = useRef(false);
+
   const startTransmit = async () => {
-    if (isTransmitting) return;
+    if (txActiveRef.current || txStartingRef.current) return;
     setError(null);
+    txStartingRef.current = true;
     try {
       await invoke('start_transmit');
+      txActiveRef.current = true;
       setIsTransmitting(true);
       Sounds.pttStart();
+      if (!pttPressedRef.current) {
+        // Released while the start was in flight.
+        await stopTransmit();
+      }
     } catch (e) {
       console.error('Failed to start transmit:', e);
       setError(`Transmit failed: ${e}`);
       Sounds.error();
+    } finally {
+      txStartingRef.current = false;
     }
   };
 
   const stopTransmit = async () => {
-    if (!isTransmitting) return;
+    if (!txActiveRef.current) return;
+    txActiveRef.current = false;
+    setIsTransmitting(false);
     try {
       await invoke('stop_transmit');
-      setIsTransmitting(false);
       // Roger beep is handled by the backend (plays locally via CPAL + sends to peers)
     } catch (e) {
       console.error('Failed to stop transmit:', e);
@@ -479,18 +496,19 @@ export default function App() {
   const handlePttDown = useCallback(() => {
     // Allow PTT when local discovery is active OR a cellular relay session is
     // joined (TX fans out to every live plane so mixed-protocol peers hear us).
-    if (!isTransmitting && (isSearching || cellularRoom !== null)) {
+    if (isSearching || cellularRoom !== null) {
+      pttPressedRef.current = true;
       startTransmit();
     }
-  }, [isTransmitting, isSearching, cellularRoom]);
+  }, [isSearching, cellularRoom]);
 
   const handlePttUp = useCallback(() => {
-    if (isTransmitting) {
-      stopTransmit();
-    }
-  }, [isTransmitting]);
+    pttPressedRef.current = false;
+    stopTransmit();
+  }, []);
 
-  // Keyboard PTT
+  // Keyboard PTT. Key-up and focus loss always release, whatever view is
+  // showing, so a held key plus Alt-Tab or a view switch cannot strand TX.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !e.repeat && currentView === 'walkie') {
@@ -500,18 +518,29 @@ export default function App() {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && currentView === 'walkie') {
-        e.preventDefault();
+      if (e.code === 'Space') {
+        if (currentView === 'walkie') e.preventDefault();
         handlePttUp();
       }
     };
 
+    const releaseOnFocusLoss = () => handlePttUp();
+    const releaseOnHidden = () => {
+      if (document.visibilityState === 'hidden') handlePttUp();
+    };
+
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', releaseOnFocusLoss);
+    window.addEventListener('pointerup', releaseOnFocusLoss);
+    document.addEventListener('visibilitychange', releaseOnHidden);
 
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', releaseOnFocusLoss);
+      window.removeEventListener('pointerup', releaseOnFocusLoss);
+      document.removeEventListener('visibilitychange', releaseOnHidden);
     };
   }, [currentView, handlePttDown, handlePttUp]);
 
@@ -659,6 +688,7 @@ export default function App() {
           onMouseLeave={handlePttUp}
           onTouchStart={(e) => { e.preventDefault(); handlePttDown(); }}
           onTouchEnd={(e) => { e.preventDefault(); handlePttUp(); }}
+          onTouchCancel={handlePttUp}
           disabled={!canTalk}
         >
           <span className="ptt-icon">{isTransmitting ? <IconRecording size={48} /> : <IconMic size={48} />}</span>
