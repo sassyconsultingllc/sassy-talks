@@ -452,16 +452,16 @@ impl EmergencyState {
         Some(active.signal.encode())
     }
 
-    /// Drop the coordinate and note from the active beacon and return the
-    /// re-encoded frame. Used when a beacon can no longer be sealed (session
-    /// key gone mid-emergency): the distress call keeps going out, but never
-    /// with a location or free text in the clear. `None` when inactive.
     /// Re-target the controller at a new display name, keeping the current
     /// incident's stamp high-water mark (re-activation mid-incident).
     pub fn rename(&mut self, sender_id: impl Into<String>) {
         self.sender_id = sender_id.into();
     }
 
+    /// Drop the coordinate and note from the active beacon and return the
+    /// re-encoded frame. Used when a beacon can no longer be sealed (session
+    /// key gone mid-emergency): the distress call keeps going out, but never
+    /// with a location or free text in the clear. `None` when inactive.
     pub fn redact_private(&mut self) -> Option<Vec<u8>> {
         let active = self.active.as_mut()?;
         active.signal.coord = None;

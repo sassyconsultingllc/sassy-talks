@@ -3852,7 +3852,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     lon_e7: jni::sys::jint,
     note: JString<'local>,
 ) -> jni::sys::jbyteArray {
-    use crate::emergency::{EmergencyKind, EmergencyState, FixedCoord};
+    use crate::emergency::{EmergencyKind, FixedCoord};
 
     let note: Option<String> = env
         .get_string(&note)
@@ -3878,8 +3878,8 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         _ => EmergencyKind::Sos,
     };
 
-    // Rebuild the controller against the CURRENT device name so a responder
-    // sees who is calling, not a stale profile name from process start.
+    // Point the controller at the CURRENT device name so a responder sees who
+    // is calling, not a stale profile name from process start.
     let sender = guard
         .state_machine
         .as_ref()
