@@ -339,7 +339,8 @@ class PttCoordinator(
     @Volatile private var undeliveredEmergencyFrame: ByteArray? = null
 
     /** Envelope-authenticated peer that raised each active emergency (by sender id). */
-    private val emergencyRaisedBy = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Guards read-modify-write of [peerEmergencies] across relay and BLE threads. */
+    private val peerEmergencyLock = Any()
 
     /**
      * Raise a distress beacon and start the re-broadcast loop.
@@ -385,11 +386,12 @@ class PttCoordinator(
 
     /** Broadcast a beacon and record whether anyone could have received it. */
     private fun sendEmergencyBeacon(frame: ByteArray): Boolean {
-        // The relay push-wakes sleeping phones for a WAKE or a PTT start, not
-        // for a beacon. Send the WAKE with it so an SOS reaches them; the
-        // cooldown here and the relay's own per-phone limit bound the pushes.
-        maybeWakeStalePeers(viaRelay = true, force = true)
+        // Beacon first, then the WAKE: the relay marks the room as in an
+        // emergency when the beacon arrives, so the push the WAKE triggers is
+        // the high-priority emergency alert rather than a plain wake that
+        // spends the per-phone push cooldown.
         val delivered = broadcastEmergencyFrame(frame)
+        maybeWakeStalePeers(viaRelay = true, force = true)
         undeliveredEmergencyFrame = if (delivered) null else frame
         if (selfEmergencyDelivered.value != delivered) {
             selfEmergencyDelivered.value = delivered
@@ -423,6 +425,16 @@ class PttCoordinator(
         if (frame != null) {
             broadcastEmergencyFrame(frame)
             Log.w(TAG, "EMERGENCY CLEARED — stand-down sent")
+            // A single lost stand-down leaves every teammate's alarm up for
+            // good (receivers never expire an incident). Repeat it twice;
+            // a duplicate is a harmless no-op on receivers.
+            scope.launch {
+                for (waitMs in longArrayOf(2_000L, 5_000L)) {
+                    delay(waitMs)
+                    if (selfEmergencyActive.value) return@launch // raised again
+                    broadcastEmergencyFrame(frame)
+                }
+            }
         }
     }
 
@@ -475,35 +487,43 @@ class PttCoordinator(
      * A malformed or hostile frame decodes to null and is dropped.
      */
     private fun handleEmergencyFrame(peerId: String, raw: ByteArray) {
-        val json = SassyTalkNative.emergencyDecode(raw) ?: run {
-            Log.w(TAG, "EMERGENCY: undecodable frame from $peerId — dropped")
-            return
+        // Incidents are keyed by the AUTHENTICATED envelope sender. The name in
+        // the payload is the device name, which repeats ("Pixel 8") and which
+        // any member could claim; it is only a display label.
+        val op = raw.firstOrNull()
+        val json = SassyTalkNative.emergencyDecode(raw)
+        val o = try {
+            json?.let { org.json.JSONObject(it) }
+        } catch (_: Throwable) {
+            null
+        } ?: when (op) {
+            // The envelope proved room membership but the body would not open
+            // (e.g. this phone is on a different audio key mid-rekey). The
+            // distress call itself still counts; raise it without details.
+            ControlFrame.OP_EMERGENCY, ControlFrame.OP_MANDOWN -> org.json.JSONObject()
+                .put("op", if (op == ControlFrame.OP_MANDOWN) "mandown" else "emergency")
+                .put("kind", if (op == ControlFrame.OP_MANDOWN) "mandown" else "sos")
+                .put("ts", System.currentTimeMillis())
+            ControlFrame.OP_EMERGENCY_CLEAR -> org.json.JSONObject()
+                .put("op", "clear")
+                .put("ts", Long.MAX_VALUE)
+            else -> {
+                Log.w(TAG, "EMERGENCY: undecodable frame from $peerId — dropped")
+                return
+            }
         }
-        try {
-            val o = org.json.JSONObject(json)
-            val sender = o.optString("sender", "").ifEmpty { peerId }
+        val label = o.optString("sender", "").ifEmpty { peerId }
+        synchronized(peerEmergencyLock) {
             when (o.optString("op")) {
                 "clear" -> {
-                    // The inner sender id is self-declared. Without this check
-                    // any room member could silence someone else's SOS by
-                    // naming them in a clear frame.
-                    val active = peerEmergencies.value[sender] ?: return
-                    val raisedBy = emergencyRaisedBy[sender]
-                    if (raisedBy != null && raisedBy != peerId) {
-                        Log.w(TAG, "EMERGENCY clear for $sender rejected: sent by $peerId, raised by $raisedBy")
-                        try {
-                            onEmergencyAudit?.invoke("peer_clear_rejected", "sender=$sender reason=not_raiser")
-                        } catch (_: Throwable) {}
-                        return
-                    }
+                    val active = peerEmergencies.value[peerId] ?: return
                     if (o.optLong("ts", 0L) < active.timestampMs) {
-                        Log.w(TAG, "EMERGENCY clear for $sender rejected: older than the active beacon")
+                        Log.w(TAG, "EMERGENCY clear for $label rejected: older than the active beacon")
                         return
                     }
-                    emergencyRaisedBy.remove(sender)
-                    peerEmergencies.value = peerEmergencies.value - sender
-                    try { onEmergencyAudit?.invoke("peer_cleared", "sender=$sender") } catch (_: Throwable) {}
-                    Log.w(TAG, "EMERGENCY CLEARED by $sender")
+                    peerEmergencies.value = peerEmergencies.value - peerId
+                    try { onEmergencyAudit?.invoke("peer_cleared", "sender=$label") } catch (_: Throwable) {}
+                    Log.w(TAG, "EMERGENCY CLEARED by $label")
                 }
                 "emergency", "mandown" -> {
                     val timestamp = o.optLong("ts", 0L)
@@ -513,47 +533,47 @@ class PttCoordinator(
                     // rejected for clock skew is a silent loss. The bound only
                     // stops replays of day-old beacons; rejections are audited.
                     if (timestamp <= 0L || ageMs > EMERGENCY_MAX_AGE_MS || ageMs < -EMERGENCY_MAX_FUTURE_MS) {
-                        Log.w(TAG, "EMERGENCY from $sender rejected: stale/future timestamp age=${ageMs}ms")
+                        Log.w(TAG, "EMERGENCY from $label rejected: stale/future timestamp age=${ageMs}ms")
                         try {
-                            onEmergencyAudit?.invoke("peer_rejected_clock", "sender=$sender age_ms=$ageMs")
+                            onEmergencyAudit?.invoke("peer_rejected_clock", "sender=$label age_ms=$ageMs")
                         } catch (_: Throwable) {}
                         return
                     }
+                    val previous = peerEmergencies.value[peerId]
                     val e = PeerEmergency(
-                        senderId = sender,
+                        senderId = label,
                         kind = o.optString("kind", "sos"),
-                        timestampMs = timestamp,
-                        lat = if (o.has("lat")) o.optDouble("lat") else null,
-                        lon = if (o.has("lon")) o.optDouble("lon") else null,
-                        note = o.optString("note", "").ifEmpty { null },
+                        timestampMs = maxOf(timestamp, previous?.timestampMs ?: 0L),
+                        lat = if (o.has("lat")) o.optDouble("lat") else previous?.lat,
+                        lon = if (o.has("lon")) o.optDouble("lon") else previous?.lon,
+                        note = o.optString("note", "").ifEmpty { previous?.note },
                         sealed = o.optBoolean("sealed", false),
                     )
                     // Preempt the local transmitter once, when the emergency
                     // starts. Beacons repeat every 5 s for the whole incident;
                     // releasing on each one cut responders off mid-sentence.
                     // A device broadcasting its own emergency keeps the floor.
-                    val isNew = !peerEmergencies.value.containsKey(sender)
+                    val isNew = previous == null
                     if (isNew && transmitting.get() && !selfEmergencyActive.value) {
-                        Log.w(TAG, "Local floor released for new emergency from $sender")
+                        Log.w(TAG, "Local floor released for new emergency from $label")
                         onPttReleased()
-                        _pttRejectReason.value = "Emergency from $sender"
+                        _pttRejectReason.value = "Emergency from $label"
                     }
-                    emergencyRaisedBy.putIfAbsent(sender, peerId)
-                    peerEmergencies.value = peerEmergencies.value + (sender to e)
-                    try {
-                        onEmergencyAudit?.invoke(
-                            "peer_raised",
-                            "sender=$sender kind=${e.kind} sealed=${e.sealed}",
+                    peerEmergencies.value = peerEmergencies.value + (peerId to e)
+                    if (isNew) {
+                        try {
+                            onEmergencyAudit?.invoke(
+                                "peer_raised",
+                                "sender=$label kind=${e.kind} sealed=${e.sealed}",
+                            )
+                        } catch (_: Throwable) {}
+                        Log.w(
+                            TAG,
+                            "EMERGENCY from $label kind=${e.kind} coord=${e.lat != null} sealed=${e.sealed}",
                         )
-                    } catch (_: Throwable) {}
-                    Log.w(
-                        TAG,
-                        "EMERGENCY from $sender kind=${e.kind} coord=${e.lat != null} sealed=${e.sealed}",
-                    )
+                    }
                 }
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "EMERGENCY: bad decode JSON from $peerId: ${t.message}")
         }
     }
 

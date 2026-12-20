@@ -249,6 +249,8 @@ pub const FRESHNESS_RELEARN_GAP_MS: u64 = 60_000;
 pub const FRESHNESS_RELEARN_MAX_SHIFT_MS: i64 = 60 * 60 * 1000;
 /// Absolute bound on how old a frame may be by the receiver's clock.
 pub const FRESHNESS_HARD_MAX_MS: i64 = 24 * 60 * 60 * 1000;
+/// Frames stamped further ahead of the receiver than this are refused.
+pub const FRESHNESS_MAX_FUTURE_MS: i64 = 60 * 60 * 1000;
 const FRESHNESS_MAX_SENDERS: usize = 256;
 
 impl Default for AudioFreshness {
@@ -268,7 +270,9 @@ impl AudioFreshness {
     /// True when the frame may be played. Updates the sender's learned offset.
     pub fn accept(&mut self, sender_id: &str, timestamp_ms: u64, now_ms: u64) -> bool {
         let offset = now_ms as i64 - timestamp_ms as i64;
-        if offset > FRESHNESS_HARD_MAX_MS {
+        // Far-future frames would become the sender's baseline and mute its
+        // real audio; no sane clock is an hour ahead.
+        if offset > FRESHNESS_HARD_MAX_MS || offset < -FRESHNESS_MAX_FUTURE_MS {
             return false;
         }
         match self.offsets.get_mut(sender_id) {
@@ -345,6 +349,10 @@ mod freshness_tests {
         let mut f = AudioFreshness::new();
         assert!(!f.accept("b", NOW - 25 * 3_600_000, NOW));
         assert!(f.accept("c", NOW + 5_000, NOW), "future skew is allowed");
+        assert!(
+            !f.accept("d", NOW + 2 * 3_600_000, NOW),
+            "but not hours ahead"
+        );
     }
 
     #[test]

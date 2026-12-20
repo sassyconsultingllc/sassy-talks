@@ -1243,10 +1243,12 @@ class WalkieService : Service() {
                 for (sender in shown - active.keys) {
                     nm.cancel(EMERGENCY_NOTIFICATION_TAG, sender.hashCode())
                 }
+                // Keys are authenticated sender ids; the notification shows the
+                // incident's display name.
                 for ((sender, e) in active) {
                     if (sender in shown) continue
                     try {
-                        nm.notify(EMERGENCY_NOTIFICATION_TAG, sender.hashCode(), buildEmergencyNotification(sender, e))
+                        nm.notify(EMERGENCY_NOTIFICATION_TAG, sender.hashCode(), buildEmergencyNotification(e.senderId, e))
                     } catch (t: SecurityException) {
                         Log.w(TAG, "Emergency notification blocked: ${t.message}")
                     }

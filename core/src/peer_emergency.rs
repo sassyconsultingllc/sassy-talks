@@ -93,8 +93,12 @@ impl PeerEmergencies {
         let body: &[u8] = unsealed.as_deref().unwrap_or(payload);
 
         if op == OP_EMERGENCY_CLEAR {
-            let Ok(clear) = EmergencyClear::decode(body) else {
-                return PeerEmergencyEvent::Rejected("malformed");
+            let clear = match EmergencyClear::decode(body) {
+                Ok(c) => c,
+                // Unopenable body from the raiser's own authenticated
+                // envelope: still a stand-down (see the raise path below).
+                Err(_) if !sealed => EmergencyClear::new("", u64::MAX),
+                Err(_) => return PeerEmergencyEvent::Rejected("malformed"),
             };
             // Only the raiser's own envelope can clear its incident.
             let Some(active) = self.active.get(authenticated_peer) else {
@@ -108,8 +112,24 @@ impl PeerEmergencies {
             return PeerEmergencyEvent::Cleared { sender: label };
         }
 
-        let Ok(signal) = EmergencySignal::decode(body) else {
-            return PeerEmergencyEvent::Rejected("malformed");
+        let signal = match EmergencySignal::decode(body) {
+            Ok(sig) => sig,
+            // The envelope already proved room membership. If the sealed body
+            // cannot be opened (receiver on a different audio key, e.g. mid
+            // rekey) the distress call itself still counts: raise it without
+            // the private details instead of dropping it.
+            Err(_) if !sealed => EmergencySignal::new(
+                "",
+                if op == OP_MANDOWN {
+                    EmergencyKind::ManDown
+                } else {
+                    EmergencyKind::Sos
+                },
+                now_ms,
+                None,
+                None,
+            ),
+            Err(_) => return PeerEmergencyEvent::Rejected("malformed"),
         };
         let ts = signal.timestamp_ms;
         if ts == 0
@@ -340,10 +360,15 @@ mod tests {
     #[test]
     fn malformed_and_flood_are_bounded() {
         let mut r = PeerEmergencies::new();
-        assert_eq!(
-            r.on_frame("p", OP_EMERGENCY, &[9, 9], none, NOW),
-            PeerEmergencyEvent::Rejected("malformed")
-        );
+        // An undecodable body behind a valid envelope is still a distress call.
+        match r.on_frame("p", OP_EMERGENCY, &[9, 9], none, NOW) {
+            PeerEmergencyEvent::Raised(e) => {
+                assert_eq!(e.sender, "p");
+                assert!(e.lat.is_none() && e.note.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        r.clear_all();
         for i in 0..MAX_TRACKED {
             let (op, p) = sos(&format!("s{i}"), NOW);
             r.on_frame(&format!("p{i}"), op, &p, none, NOW);

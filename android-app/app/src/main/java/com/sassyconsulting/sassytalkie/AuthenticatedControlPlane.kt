@@ -165,9 +165,10 @@ internal class AuthenticatedControlCodec(
         // (ANDROID-CORE-026). The per-(sender, epoch) replay window already
         // stops in-process replays; these bounds only cap replays across a
         // receiver restart, and match PttCoordinator's own emergency bounds.
-        // OP_EMERGENCY_CLEAR keeps the tight window: an old clear replayed
-        // into a live incident would silence a real alarm, while a dropped
-        // clear fails safe (the alarm stays up).
+        // OP_EMERGENCY_CLEAR gets the same window, or a phone whose SOS got
+        // through on it could never stand down. An old clear replayed into a
+        // newer incident is still refused: receivers drop a clear older than
+        // the incident's latest beacon (both on the sender's own clock).
         private const val EMERGENCY_MAX_AGE_MS = 24 * 60 * 60 * 1000L
         private const val EMERGENCY_MAX_FUTURE_SKEW_MS = 60 * 60 * 1000L
 
@@ -175,7 +176,8 @@ internal class AuthenticatedControlCodec(
         val clockSkewRejections = AtomicLong(0)
 
         internal fun withinFreshness(opcode: Byte, ageMs: Long): Boolean {
-            val raise = opcode == ControlFrame.OP_EMERGENCY || opcode == ControlFrame.OP_MANDOWN
+            val raise = opcode == ControlFrame.OP_EMERGENCY || opcode == ControlFrame.OP_MANDOWN ||
+                opcode == ControlFrame.OP_EMERGENCY_CLEAR
             val maxAge = if (raise) EMERGENCY_MAX_AGE_MS else MAX_AGE_MS
             val maxFuture = if (raise) EMERGENCY_MAX_FUTURE_SKEW_MS else MAX_FUTURE_SKEW_MS
             return ageMs <= maxAge && ageMs >= -maxFuture

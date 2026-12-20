@@ -36,15 +36,19 @@ pub const MAX_FUTURE_SKEW_MS: i64 = 30 * 1000;
 /// A distress beacon from a phone whose clock drifted (BT-only field use,
 /// no NITZ, airplane mode) must still reach its peers (ANDROID-CORE-026).
 /// The per-(sender, epoch) replay window stops in-process replays; these
-/// bounds only cap replays across a receiver restart. OP_EMERGENCY_CLEAR keeps
-/// the tight window: an old clear replayed into a live incident would silence
-/// a real alarm, while a dropped clear fails safe. Mirrors Android's
-/// `AuthenticatedControlCodec.withinFreshness`.
+/// bounds only cap replays across a receiver restart. OP_EMERGENCY_CLEAR gets
+/// the same window: otherwise a phone whose SOS got through because of the
+/// wide window could never stand down. An old clear replayed into a newer
+/// incident is still refused, because receivers drop a clear older than the
+/// incident's latest beacon (both stamped by the sender's own clock). Mirrors
+/// Android's `AuthenticatedControlCodec.withinFreshness`.
 pub const EMERGENCY_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 pub const EMERGENCY_MAX_FUTURE_SKEW_MS: i64 = 60 * 60 * 1000;
 
 pub fn within_freshness(opcode: u8, age_ms: i64) -> bool {
-    let raise = opcode == crate::protocol::OP_EMERGENCY || opcode == crate::protocol::OP_MANDOWN;
+    let raise = opcode == crate::protocol::OP_EMERGENCY
+        || opcode == crate::protocol::OP_MANDOWN
+        || opcode == crate::protocol::OP_EMERGENCY_CLEAR;
     let (max_age, max_future) = if raise {
         (EMERGENCY_MAX_AGE_MS, EMERGENCY_MAX_FUTURE_SKEW_MS)
     } else {
@@ -660,13 +664,13 @@ mod tests {
     }
 
     #[test]
-    fn emergency_raise_survives_sender_clock_skew_but_clear_does_not() {
+    fn emergency_frames_survive_sender_clock_skew() {
         use crate::protocol::{OP_EMERGENCY, OP_EMERGENCY_CLEAR, OP_MANDOWN};
         let hour = 3_600_000;
         assert!(within_freshness(OP_EMERGENCY, 6 * hour));
         assert!(within_freshness(OP_MANDOWN, -hour / 2));
         assert!(!within_freshness(OP_EMERGENCY, 25 * hour));
-        assert!(!within_freshness(OP_EMERGENCY_CLEAR, 3 * 60_000));
+        assert!(within_freshness(OP_EMERGENCY_CLEAR, 3 * 60_000));
         assert!(!within_freshness(0x17, 3 * 60_000));
         assert!(within_freshness(0x17, 60_000));
     }
