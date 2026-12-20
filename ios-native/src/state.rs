@@ -158,6 +158,8 @@ pub struct StateMachine {
     /// Active peer SOS / man-down incidents (DESKTOP-IOS-043). Swift polls
     /// `sassytalkie_peer_emergencies_json` and alerts on new entries.
     peer_emergencies: Arc<Mutex<sassytalkie_core::peer_emergency::PeerEmergencies>>,
+    /// Replay guard for old authentic audio (CRYPTO-001), relay and LAN.
+    audio_freshness: Arc<Mutex<sassytalkie_core::wire::AudioFreshness>>,
     enrollment_token: Arc<Mutex<Option<String>>>,
 
     // ── Relay (Cloudflare WebSocket) ──
@@ -231,6 +233,7 @@ impl StateMachine {
             peer_emergencies: Arc::new(Mutex::new(
                 sassytalkie_core::peer_emergency::PeerEmergencies::new(),
             )),
+            audio_freshness: Arc::new(Mutex::new(sassytalkie_core::wire::AudioFreshness::new())),
             enrollment_token: Arc::new(Mutex::new(None)),
             room_id: Arc::new(Mutex::new(None)),
             session_epoch: {
@@ -557,6 +560,15 @@ impl StateMachine {
             Ok(frame) => frame,
             Err(_) => return false,
         };
+        if frame.timestamp != 0
+            && !self
+                .audio_freshness
+                .lock()
+                .unwrap()
+                .accept(&frame.sender_id, frame.timestamp, now)
+        {
+            return false;
+        }
         let takes_floor = floor_policy::audio_frame_takes_floor(frame.sequence);
         let (frame_channel, sender, compressed) =
             (frame.channel, frame.sender_id, frame.compressed);
@@ -1185,6 +1197,7 @@ impl StateMachine {
         let local_peer = self.sender_id.clone();
         let tx_seq = Arc::clone(&self.tx_seq);
         let peer_emergencies = Arc::clone(&self.peer_emergencies);
+        let audio_freshness = Arc::clone(&self.audio_freshness);
 
         thread::spawn(move || {
             info!("RX thread started");
@@ -1290,6 +1303,16 @@ impl StateMachine {
                 };
                 let (frame_channel, sender, compressed, takes_floor) =
                     match sassytalkie_core::wire::unpack_wire_frame_detailed(&plain) {
+                        Ok(f)
+                            if f.timestamp != 0
+                                && !audio_freshness.lock().unwrap().accept(
+                                    &f.sender_id,
+                                    f.timestamp,
+                                    crate::control::now_ms(),
+                                ) =>
+                        {
+                            continue;
+                        }
                         Ok(f) => (
                             f.channel,
                             f.sender_id,

@@ -810,6 +810,8 @@ impl SenderDecodeState {
 pub struct RxSharedState {
     sender_states: HashMap<String, SenderDecodeState>,
     playout_queue: VecDeque<Vec<i16>>,
+    /// Replay guard for old authentic audio (CRYPTO-001), all RX paths.
+    freshness: sassytalkie_core::wire::AudioFreshness,
 }
 
 /// Cap playout backlog at ~1 s. Beyond that, drop oldest frames to stay near
@@ -834,6 +836,7 @@ impl RxSharedState {
         Self {
             sender_states: HashMap::new(),
             playout_queue: VecDeque::new(),
+            freshness: sassytalkie_core::wire::AudioFreshness::new(),
         }
     }
 
@@ -953,6 +956,16 @@ pub fn process_incoming_wire_frame(
         return;
     }
     if compressed.is_empty() {
+        return;
+    }
+    // Old authentic audio replayed after the AEAD window rolled over or
+    // after a restart must not play as live (CRYPTO-001).
+    if timestamp != 0
+        && !rx_shared
+            .lock_or_recover()
+            .freshness
+            .accept(sender_id, timestamp, now_wall_ms())
+    {
         return;
     }
 

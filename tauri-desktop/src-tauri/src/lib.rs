@@ -800,10 +800,23 @@ fn spawn_audio_rx_loop(
         // orders/queues multiple speakers correctly once each gets its own
         // decoder + real timestamp below.
         const FRAME_MS: u64 = 20;
+        let mut freshness = sassytalkie_core::wire::AudioFreshness::new();
         while let Some(frame) = audio_rx.recv().await {
             // Don't play audio while transmitting
             if is_transmitting.load(Ordering::Relaxed) {
                 continue;
+            }
+            // Old authentic audio replayed after the AEAD window rolled over
+            // or after a restart must not play as live (CRYPTO-001).
+            if frame.timestamp != 0 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if !freshness.accept(&frame.sender, frame.timestamp, now) {
+                    tracing::debug!("Dropped stale audio frame (replay guard)");
+                    continue;
+                }
             }
             is_receiving.store(true, Ordering::Relaxed);
             let peer = peers.get_or_insert(&frame.sender, Instant::now());

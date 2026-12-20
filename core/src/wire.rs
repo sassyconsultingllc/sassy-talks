@@ -218,6 +218,109 @@ pub fn unpack_wire_frame(data: &[u8]) -> Result<(u8, u8, String, String, u64, Ve
     ))
 }
 
+/// Audio freshness gate against replayed old audio (CRYPTO-001).
+///
+/// The AEAD replay window is a bounded FIFO held in RAM: once it rolls over,
+/// or after the receiver restarts, an authentic frame captured hours ago opens
+/// again and would play as live ("shots fired at X"). The wire timestamp is
+/// the sender's wall clock, which can be off by minutes on a field phone, so
+/// an absolute "now +/- N s" check would mute a skewed sender entirely.
+/// Instead each sender's clock offset is learned from its freshest frame and
+/// a frame is played only when it is no more than [`FRESHNESS_TOLERANCE_MS`]
+/// older than that sender's freshest offset. Frames more than
+/// [`FRESHNESS_HARD_MAX_MS`] old by our clock are refused outright, which also
+/// covers the first frames after a restart before an offset is learned.
+pub struct AudioFreshness {
+    /// sender -> smallest (now - timestamp) seen, i.e. its freshest offset.
+    offsets: std::collections::HashMap<String, i64>,
+    order: std::collections::VecDeque<String>,
+}
+
+/// Catch-up replay (15 s) + relay queueing + jitter.
+pub const FRESHNESS_TOLERANCE_MS: i64 = 45_000;
+/// Absolute bound on how old a frame may be by the receiver's clock.
+pub const FRESHNESS_HARD_MAX_MS: i64 = 24 * 60 * 60 * 1000;
+const FRESHNESS_MAX_SENDERS: usize = 256;
+
+impl Default for AudioFreshness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioFreshness {
+    pub fn new() -> Self {
+        Self {
+            offsets: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// True when the frame may be played. Updates the sender's learned offset.
+    pub fn accept(&mut self, sender_id: &str, timestamp_ms: u64, now_ms: u64) -> bool {
+        let offset = now_ms as i64 - timestamp_ms as i64;
+        if offset > FRESHNESS_HARD_MAX_MS {
+            return false;
+        }
+        match self.offsets.get_mut(sender_id) {
+            Some(best) => {
+                if offset < *best {
+                    *best = offset;
+                    true
+                } else {
+                    offset - *best <= FRESHNESS_TOLERANCE_MS
+                }
+            }
+            None => {
+                if self.offsets.len() >= FRESHNESS_MAX_SENDERS {
+                    if let Some(old) = self.order.pop_front() {
+                        self.offsets.remove(&old);
+                    }
+                }
+                self.offsets.insert(sender_id.to_string(), offset);
+                self.order.push_back(sender_id.to_string());
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn skewed_sender_is_heard_but_its_old_audio_is_not_replayed() {
+        let mut f = AudioFreshness::new();
+        // Sender clock 10 minutes behind: still plays.
+        let skew = 600_000;
+        assert!(f.accept("a", NOW - skew, NOW));
+        assert!(f.accept("a", NOW + 20 - skew, NOW + 20));
+        // Catch-up of a frame 10 s old still plays.
+        assert!(f.accept("a", NOW + 1_000 - skew - 10_000, NOW + 1_000));
+        // The same sender's audio from an hour earlier does not.
+        assert!(!f.accept("a", NOW - skew - 3_600_000, NOW + 2_000));
+    }
+
+    #[test]
+    fn day_old_audio_is_refused_even_from_a_new_sender() {
+        let mut f = AudioFreshness::new();
+        assert!(!f.accept("b", NOW - 25 * 3_600_000, NOW));
+        assert!(f.accept("c", NOW + 5_000, NOW), "future skew is allowed");
+    }
+
+    #[test]
+    fn sender_table_is_bounded() {
+        let mut f = AudioFreshness::new();
+        for i in 0..1_000 {
+            f.accept(&format!("s{i}"), NOW, NOW);
+        }
+        assert!(f.offsets.len() <= 256);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
