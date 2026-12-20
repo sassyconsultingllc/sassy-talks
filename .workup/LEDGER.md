@@ -1,0 +1,47 @@
+# Workup ledger: 2026-12-20
+
+Scope: whole repo (Rust core, Android app and native, iOS, Tauri desktop, Cloudflare relay, store and site copy).
+Method: 8-lens audit swarm (relay, crypto, native, Android core, Android UI, desktop/iOS, supply chain, website), then fix waves with tests per fix.
+Branch: `claude/project-thread-kgjf74` (PR #64). Site fixes: sassyconsultingllc-cloudflare PR #26.
+
+This repository is public. The full finding list, including issues that are
+still open, is kept privately with the owner. This ledger lists only what is
+fixed or decided.
+
+## Counts
+
+| | Findings | High |
+|---|---|---|
+| Raised by sweep | 370 | 38 |
+| Fixed on this branch or PR #26 | 48 | 33 |
+| Mitigated (panic=abort kept; the poisoned-lock abort path removed) | 1 | 1 |
+| Owner decision pending (product, protocol, key rotation, production) | 6 | 4 |
+| Open: medium and low, next waves | about 315 | 0 |
+
+## Fixed (by area)
+
+| Area | What changed | Commit |
+|---|---|---|
+| SOS send | Coordinates/note never go out in the clear; SOS arms and retries when native is not ready; restored indicator is honest | 93332a6, cca9c9a |
+| SOS receive | Android alarm notification per sender; iOS banner + time-sensitive notification; desktop banner + alarm; shared core rules (only the raiser clears) | cca9c9a, c83fe71, c8b1cef |
+| SOS delivery | Relay rate-limit exemption, room budget bypass, high-priority APNs/FCM alert push | bf06f95 |
+| SOS clock skew | Distress beacons accepted across 24 h / 1 h skew; clear stays strict | 44b6abe |
+| PTT safety | Native hard max-TX ceiling; desktop release always lands; iOS no longer stuck in Transmitting | a7a054f, aba11af, c83fe71 |
+| Crypto | Low-order X25519 rejected; 64-bit desktop nonce prefix; replayed old audio refused on all platforms | ca8f966, f493966 |
+| Desktop LAN | No plaintext or unauthenticated LAN audio; encryption cannot be disabled | 36c8cd5 |
+| Desktop TLS | Pins checked over the validated chain | 9f19e15 |
+| MDM | Enrollment token actually enforced on join | 4a97119 |
+| Invites | Confirmation before an invite replaces a live channel | 19a9066 |
+| Privacy | Policy v3.0.0, Data safety answers, store copy; diagnostics and logs no longer carry room ids | fd50117, 5a89c8d, dd24dc3 |
+| Native stability | Poisoned mutexes recovered; WiFi Direct drop keeps other paths; pending Java exceptions cleared; RX-thread local frames | 4ea2f45, a32e53d, 720ccaa |
+| Supply chain | Advisory and yanked-crate lock bumps; CSPRNG license secrets; pinned wrangler | 42fb2bd, a26e83a |
+| Relay push | Wake registrations kept on provider config errors | b16676d |
+| Store (site repo) | Paid buyers no longer stranded; app products never get an unusable website key | PR #26 |
+
+## SHIP
+
+| Step | State | Evidence |
+|---|---|---|
+| BRANCH / COMMIT / PUSH | done | PR #64, PR #26 |
+| CI | green on b977895 (iOS sim, Android JVM, Rust fmt/clippy/tests, desktop smoke, worker); build-macos runner retired upstream | GitHub checks |
+| MERGE / VERSION / TAG / RELEASE / DEPLOY | waiting on owner | SHIP TO: pr |
