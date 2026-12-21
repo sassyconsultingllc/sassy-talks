@@ -53,6 +53,7 @@ fixed or decided.
 | 6 | Scenario walk-through of the clear high-water mark | dry on correctness; 2 cosmetic fixed (3330cfd) |
 | 7 | CI on head 0f3de93 (Kotlin, Swift, Rust, worker, desktop builds and tests) | dry: all green, macOS universal build included (8fcae05) |
 | 8 | Wave 2 independent review | 1 medium, 1 low; both fixed (5c37632) |
+| 9 | Wave 2 scenario walk (12 h shift, key rotation, outage, channel switch, 40-phone room, hibernation) | 2 medium fixed: heartbeats kept rooms busy so re-auth never ran; presence cap could drop SOS wakes (now 128) |
 
 Accepted residuals (documented, not fixed here): a malicious room member can
 impersonate another member's sender id because control envelopes use the

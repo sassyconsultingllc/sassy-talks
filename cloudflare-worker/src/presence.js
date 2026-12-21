@@ -51,9 +51,10 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
-// Twice the room's live capacity (MAX_PEERS_PER_ROOM = 16 in ptt-relay.js):
-// room for every member plus a reinstall or two each.
-export const MAX_PRESENCE_PER_ROOM = 32;
+// Well above the room's live capacity (MAX_PEERS_PER_ROOM = 16 in
+// ptt-relay.js): rows are metadata-only, and an evicted row is a member whose
+// phone is not woken for an SOS, so the cap only guards against abuse.
+export const MAX_PRESENCE_PER_ROOM = 128;
 
 const enc = (s) => encodeURIComponent(s);
 export const presenceKey = (roomId, peerId) => `presence2:${enc(roomId)}:${enc(peerId)}`;

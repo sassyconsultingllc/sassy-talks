@@ -214,13 +214,24 @@ describe("RELAY-023 socket authorization lapses", () => {
     const socks = [0, 1, 2].map((i) => sock({ peer: `p${i}`, lastSeenMs: Date.now(), tokenExpSec: exp, keyId: retired }));
     const r = room(socks, env);
 
-    r.lastBinaryMs = Date.now() - 1_000; // someone is mid-transmission
+    r.lastTrafficMs = Date.now() - 1_000; // someone is mid-transmission
     await r.alarm();
     expect(socks.every((s) => s.closeCode === null)).toBe(true);
 
-    r.lastBinaryMs = Date.now() - AUTH_CLOSE_QUIET_MS;
+    r.lastTrafficMs = Date.now() - AUTH_CLOSE_QUIET_MS;
     await r.alarm();
     expect(socks.filter((s) => s.closeCode === REAUTH_CLOSE_CODE).length).toBe(MAX_AUTH_CLOSES_PER_SWEEP);
+  });
+
+  it("heartbeats and small control frames do not keep the room busy", async () => {
+    const ws = sock({ peer: "a", lastSeenMs: Date.now() });
+    const r = room([ws], { AUTH_SECRET: SECRET });
+    r.sessions.set(ws, ws.att);
+    r.lastTrafficMs = 0;
+    try { await r.webSocketMessage(ws, new Uint8Array(8).buffer); } catch { /* fan-out not modelled */ }
+    expect(r.lastTrafficMs).toBe(0);
+    try { await r.webSocketMessage(ws, new Uint8Array(200).buffer); } catch { /* fan-out not modelled */ }
+    expect(r.lastTrafficMs).toBeGreaterThan(0);
   });
 
   it("in-band reauth extends the socket; a token for another room is refused", async () => {

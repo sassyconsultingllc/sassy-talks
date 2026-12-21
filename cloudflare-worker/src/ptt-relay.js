@@ -89,8 +89,8 @@ const EMERGENCY_WAKE_WINDOW_MS = 60_000;
 // live emergency.
 export const TOKEN_OVERRUN_SEC = 6 * 60 * 60;
 export const REAUTH_CLOSE_CODE = 1001;
-// A lapse close waits until the room has carried no binary (voice or
-// control) frame for this long, so it never cuts into a transmission or the
+// A lapse close waits until the room has carried no voice or payload
+// frame for this long, so it never cuts into a transmission or the
 // reply to one, and closes at most this many sockets per sweep so a key
 // rotation reconnects a busy room gradually.
 export const AUTH_CLOSE_QUIET_MS = 10_000;
@@ -370,6 +370,9 @@ export class PttRoom extends DurableObject {
     // Map<WebSocket, { id: string, device: string, peer: string, joinedAt: number, lastSeenMs: number }>
     // Restored from serialized attachments on wake-up
     this.sessions = new Map();
+    // Treat a freshly woken room as busy, so no lapse close fires before the
+    // room has had a chance to show whether a transmission is under way.
+    this.lastTrafficMs = Date.now();
     // In-memory shadow of "is the sweeper alarm armed?". Previously we
     // called `ctx.storage.getAlarm()` on every binary frame (~50 reads/sec
     // per active speaker) which is a hot-path storage round-trip both in
@@ -563,7 +566,12 @@ export class PttRoom extends DurableObject {
 
     // Size cap before anything copies, parses or fans the frame out.
     const inboundSize = typeof message === "string" ? textByteLength(message) : message.byteLength;
-    if (typeof message !== "string") this.lastBinaryMs = Date.now();
+    // Voice and other payload-bearing frames mark the room busy for lapse
+    // closes; heartbeats and small control frames (<= 64 B) do not, or a
+    // connected room would never count as quiet.
+    if (typeof message !== "string" && message.byteLength > CONTROL_EXEMPT_MAX_BYTES) {
+      this.lastTrafficMs = Date.now();
+    }
     if (inboundSize > MAX_INBOUND_FRAME_BYTES) {
       this.markClosing(ws);
       try { ws.close(1009, "Frame too large"); } catch { /* already closed */ }
@@ -738,6 +746,7 @@ export class PttRoom extends DurableObject {
       if (looksLikeTrigger(bytes)) {
         if (looksLikeEmergency(bytes)) {
           this.emergencyWakeUntilMs = Date.now() + EMERGENCY_WAKE_WINDOW_MS;
+          this.lastTrafficMs = Date.now();
         }
         this.ctx.waitUntil(this.firePushesForOfflinePeers(sockets));
       }
@@ -863,7 +872,7 @@ export class PttRoom extends DurableObject {
     // Authorization lapses are not enforced while the room has a live
     // emergency: a forced reconnect must never cut into distress traffic.
     const emergencyLive = now <= (this.emergencyWakeUntilMs || 0);
-    const roomQuiet = now - (this.lastBinaryMs || 0) >= AUTH_CLOSE_QUIET_MS;
+    const roomQuiet = now - (this.lastTrafficMs || 0) >= AUTH_CLOSE_QUIET_MS;
     const keyIds = emergencyLive || !roomQuiet ? null : await this.activeKeyIds();
     let authClosesLeft = MAX_AUTH_CLOSES_PER_SWEEP;
     const nowSec = Math.floor(now / 1000);
