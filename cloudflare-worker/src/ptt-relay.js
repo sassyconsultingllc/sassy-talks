@@ -117,11 +117,12 @@ export function authLapse(session, nowSec, activeKeyIds) {
 
 // Rate-limit relief for small control frames (PTT_STOP, floor release, ...).
 // When a sender's bucket is empty, up to this many control-shaped frames of
-// at most CONTROL_EXEMPT_MAX_BYTES (a sealed PTT_STOP_V2 is 48 B) per second
+// at most CONTROL_EXEMPT_MAX_BYTES per second (a PTT_STOP_V2 inside the
+// authenticated envelope is about 100 B with a typical sender id)
 // still go through, so a release is not lost and peers are not left showing a
 // stuck talker.
 const CONTROL_EXEMPT_PER_SEC = 10;
-const CONTROL_EXEMPT_MAX_BYTES = 64;
+const CONTROL_EXEMPT_MAX_BYTES = 160;
 // At most one {"type":"rate_limited"} notice per socket per this interval.
 const RATE_NOTICE_INTERVAL_MS = 1_000;
 
@@ -203,6 +204,20 @@ export function attachedPeers(sockets, nowMs) {
  * opcode 0x10..0x20 AND a TLV length that exactly covers the frame. Sealed
  * control (0x18) matches; sealed audio (random nonce first) practically never.
  */
+// HEARTBEAT, RECV_ACK, EOT_ACK: periodic liveness traffic, not a transmission.
+const LIVENESS_OPS = new Set([0x10, 0x11, 0x12]);
+
+/**
+ * A heartbeat or ack, bare or inside the authenticated control envelope
+ * (0x18, version 1, inner-opcode hint at byte 4). Tiny frames count too.
+ */
+export function isLivenessFrame(bytes) {
+  if (bytes.length <= 16) return true;
+  if (!isControlFrameShape(bytes)) return false;
+  if (bytes[0] === 0x18) return bytes.length >= 5 && bytes[3] === 1 && LIVENESS_OPS.has(bytes[4]);
+  return LIVENESS_OPS.has(bytes[0]);
+}
+
 export function isControlFrameShape(bytes) {
   if (bytes.length < 3 || bytes[0] < 0x10 || bytes[0] > 0x20) return false;
   const payloadLen = bytes[1] | (bytes[2] << 8);
@@ -566,10 +581,12 @@ export class PttRoom extends DurableObject {
 
     // Size cap before anything copies, parses or fans the frame out.
     const inboundSize = typeof message === "string" ? textByteLength(message) : message.byteLength;
-    // Voice and other payload-bearing frames mark the room busy for lapse
-    // closes; heartbeats and small control frames (<= 64 B) do not, or a
-    // connected room would never count as quiet.
-    if (typeof message !== "string" && message.byteLength > CONTROL_EXEMPT_MAX_BYTES) {
+    // Voice, PTT and SOS frames mark the room busy for lapse closes;
+    // liveness frames (heartbeats and acks, sent every few seconds) do not,
+    // or a connected room would never count as quiet.
+    if (typeof message !== "string" && !isLivenessFrame(message instanceof ArrayBuffer
+      ? new Uint8Array(message)
+      : new Uint8Array(message.buffer, message.byteOffset, message.byteLength))) {
       this.lastTrafficMs = Date.now();
     }
     if (inboundSize > MAX_INBOUND_FRAME_BYTES) {

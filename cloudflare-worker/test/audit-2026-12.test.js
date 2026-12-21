@@ -5,7 +5,7 @@ import { describe, it, expect, vi } from "vitest";
 import worker, { healthResponse } from "../src/ptt-relay-worker.js";
 import { handlePresenceRoute, listPresence, MAX_PRESENCE_PER_ROOM, presenceKey } from "../src/presence.js";
 import {
-  PttRoom, authLapse, textByteLength, TOKEN_OVERRUN_SEC, REAUTH_CLOSE_CODE, AUTH_CLOSE_QUIET_MS, MAX_AUTH_CLOSES_PER_SWEEP,
+  PttRoom, authLapse, textByteLength, TOKEN_OVERRUN_SEC, REAUTH_CLOSE_CODE, AUTH_CLOSE_QUIET_MS, isLivenessFrame, MAX_AUTH_CLOSES_PER_SWEEP,
 } from "../src/ptt-relay.js";
 import { hmacSha256Hex, keyIdFor } from "../src/relay-auth.js";
 import { handleViewerRoute } from "../src/viewer.js";
@@ -223,6 +223,17 @@ describe("RELAY-023 socket authorization lapses", () => {
     expect(socks.filter((s) => s.closeCode === REAUTH_CLOSE_CODE).length).toBe(MAX_AUTH_CLOSES_PER_SWEEP);
   });
 
+  it("isLivenessFrame: bare and enveloped heartbeats/acks only", () => {
+    const env = (hint) => { const b = new Uint8Array(100); b[0] = 0x18; b[1] = 97; b[3] = 1; b[4] = hint; return b; };
+    expect(isLivenessFrame(env(0x10))).toBe(true);
+    expect(isLivenessFrame(env(0x12))).toBe(true);
+    expect(isLivenessFrame(env(0x16))).toBe(false);
+    expect(isLivenessFrame(env(0x1a))).toBe(false);
+    const bare = new Uint8Array(30); bare[0] = 0x10; bare[1] = 27;
+    expect(isLivenessFrame(bare)).toBe(true);
+    expect(isLivenessFrame(new Uint8Array(500))).toBe(false);
+  });
+
   it("heartbeats and small control frames do not keep the room busy", async () => {
     const ws = sock({ peer: "a", lastSeenMs: Date.now() });
     const r = room([ws], { AUTH_SECRET: SECRET });
@@ -230,6 +241,16 @@ describe("RELAY-023 socket authorization lapses", () => {
     r.lastTrafficMs = 0;
     try { await r.webSocketMessage(ws, new Uint8Array(8).buffer); } catch { /* fan-out not modelled */ }
     expect(r.lastTrafficMs).toBe(0);
+    // A heartbeat inside the authenticated envelope (~108 B) stays quiet.
+    const env = new Uint8Array(108);
+    env[0] = 0x18; env[1] = 105; env[2] = 0; env[3] = 1; env[4] = 0x10;
+    try { await r.webSocketMessage(ws, env.buffer); } catch { /* fan-out not modelled */ }
+    expect(r.lastTrafficMs).toBe(0);
+    // A sealed PTT stop or a voice frame marks the room busy.
+    env[4] = 0x16;
+    try { await r.webSocketMessage(ws, env.buffer); } catch { /* fan-out not modelled */ }
+    expect(r.lastTrafficMs).toBeGreaterThan(0);
+    r.lastTrafficMs = 0;
     try { await r.webSocketMessage(ws, new Uint8Array(200).buffer); } catch { /* fan-out not modelled */ }
     expect(r.lastTrafficMs).toBeGreaterThan(0);
   });
