@@ -89,6 +89,12 @@ const EMERGENCY_WAKE_WINDOW_MS = 60_000;
 // live emergency.
 export const TOKEN_OVERRUN_SEC = 6 * 60 * 60;
 export const REAUTH_CLOSE_CODE = 1001;
+// A lapse close waits until the room has carried no binary (voice or
+// control) frame for this long, so it never cuts into a transmission or the
+// reply to one, and closes at most this many sockets per sweep so a key
+// rotation reconnects a busy room gradually.
+export const AUTH_CLOSE_QUIET_MS = 10_000;
+export const MAX_AUTH_CLOSES_PER_SWEEP = 2;
 
 /**
  * Why a socket's authorization has lapsed, or null when it is still good.
@@ -557,6 +563,7 @@ export class PttRoom extends DurableObject {
 
     // Size cap before anything copies, parses or fans the frame out.
     const inboundSize = typeof message === "string" ? textByteLength(message) : message.byteLength;
+    if (typeof message !== "string") this.lastBinaryMs = Date.now();
     if (inboundSize > MAX_INBOUND_FRAME_BYTES) {
       this.markClosing(ws);
       try { ws.close(1009, "Frame too large"); } catch { /* already closed */ }
@@ -856,7 +863,9 @@ export class PttRoom extends DurableObject {
     // Authorization lapses are not enforced while the room has a live
     // emergency: a forced reconnect must never cut into distress traffic.
     const emergencyLive = now <= (this.emergencyWakeUntilMs || 0);
-    const keyIds = emergencyLive ? null : await this.activeKeyIds();
+    const roomQuiet = now - (this.lastBinaryMs || 0) >= AUTH_CLOSE_QUIET_MS;
+    const keyIds = emergencyLive || !roomQuiet ? null : await this.activeKeyIds();
+    let authClosesLeft = MAX_AUTH_CLOSES_PER_SWEEP;
     const nowSec = Math.floor(now / 1000);
 
     for (const ws of this.ctx.getWebSockets()) {
@@ -878,7 +887,8 @@ export class PttRoom extends DurableObject {
         try { ws.serializeAttachment({ ...session, offlineNotified: true }); } catch {}
         try { ws.close(1001, "Heartbeat stale"); } catch {}
         this.sessions.delete(ws);
-      } else if (keyIds && authLapse(session, nowSec, keyIds)) {
+      } else if (keyIds && authClosesLeft > 0 && authLapse(session, nowSec, keyIds)) {
+        authClosesLeft--;
         // Same close path as a stale socket: peers are told it left, and the
         // client reconnects with a freshly fetched token.
         this.bufferUntilMs = now + BUFFER_TTL_MS;

@@ -58,4 +58,14 @@ class DiagnosticsRedactionTest {
         assertTrue(out.contains(""""session_id": "788fed7c""""))
         assertTrue(out.contains(""""room_id": "a1b2c3d4""""))
     }
+
+    @Test
+    fun redactedNativeRoomMatchesFullSessionId() {
+        assertTrue(DiagnosticsCollector.roomsMatch(room, room.take(8) + "\u2026") == true)
+        // Short ids are redacted to half their length natively.
+        assertTrue(DiagnosticsCollector.roomsMatch("abcdefghijkl", "abcdef\u2026") == true)
+        assertTrue(DiagnosticsCollector.roomsMatch(room, "ffffffff\u2026") == false)
+        assertTrue(DiagnosticsCollector.roomsMatch(null, "abc\u2026") == null)
+        assertTrue(DiagnosticsCollector.roomsMatch(room, "") == null)
+    }
 }

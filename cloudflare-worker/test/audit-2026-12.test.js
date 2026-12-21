@@ -5,7 +5,7 @@ import { describe, it, expect, vi } from "vitest";
 import worker, { healthResponse } from "../src/ptt-relay-worker.js";
 import { handlePresenceRoute, listPresence, MAX_PRESENCE_PER_ROOM, presenceKey } from "../src/presence.js";
 import {
-  PttRoom, authLapse, textByteLength, TOKEN_OVERRUN_SEC, REAUTH_CLOSE_CODE,
+  PttRoom, authLapse, textByteLength, TOKEN_OVERRUN_SEC, REAUTH_CLOSE_CODE, AUTH_CLOSE_QUIET_MS, MAX_AUTH_CLOSES_PER_SWEEP,
 } from "../src/ptt-relay.js";
 import { hmacSha256Hex, keyIdFor } from "../src/relay-auth.js";
 import { handleViewerRoute } from "../src/viewer.js";
@@ -205,6 +205,22 @@ describe("RELAY-023 socket authorization lapses", () => {
     expect(stale.closeCode).toBe(1001);
     expect(fresh.closeCode).toBeNull();
     expect(fresh.sent.length).toBe(1); // PARTNER_OFFLINE for b
+  });
+
+  it("a lapse close waits for a quiet room and is spread over sweeps", async () => {
+    const env = { AUTH_SECRET: SECRET };
+    const retired = await keyIdFor("retired");
+    const exp = Math.floor(Date.now() / 1000) + 300;
+    const socks = [0, 1, 2].map((i) => sock({ peer: `p${i}`, lastSeenMs: Date.now(), tokenExpSec: exp, keyId: retired }));
+    const r = room(socks, env);
+
+    r.lastBinaryMs = Date.now() - 1_000; // someone is mid-transmission
+    await r.alarm();
+    expect(socks.every((s) => s.closeCode === null)).toBe(true);
+
+    r.lastBinaryMs = Date.now() - AUTH_CLOSE_QUIET_MS;
+    await r.alarm();
+    expect(socks.filter((s) => s.closeCode === REAUTH_CLOSE_CODE).length).toBe(MAX_AUTH_CLOSES_PER_SWEEP);
   });
 
   it("in-band reauth extends the socket; a token for another room is refused", async () => {

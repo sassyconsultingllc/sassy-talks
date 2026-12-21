@@ -23,6 +23,16 @@ object DiagnosticsCollector {
     fun roomPrefix(id: String?): String = id.orEmpty().take(8)
 
     /**
+     * Whether the native relay room (redacted: a prefix, possibly ending in an
+     * ellipsis) belongs to [sessionId]. null when either side is unknown.
+     */
+    fun roomsMatch(sessionId: String?, redactedCellRoom: String): Boolean? {
+        val shown = redactedCellRoom.removeSuffix("\u2026")
+        if (sessionId.isNullOrEmpty() || shown.isEmpty()) return null
+        return sessionId.startsWith(shown)
+    }
+
+    /**
      * Redacts every room/session id in a JSON blob destined for the
      * user-shareable dump (ANDROID-UI-004). The full id is the relay join
      * capability; the dump is labelled safe to paste into support threads.
@@ -73,9 +83,10 @@ object DiagnosticsCollector {
     fun pushLiveTelemetry(walkieService: WalkieService?) {
         if (!SassyTalkNative.isInitialized()) return
         try {
-            // Native cellular stats already carry only an 8-char prefix, so
-            // compare and display prefixes on both sides.
-            val sessionRoom = roomPrefix(SassyTalkNative.getSessionId())
+            // Native cellular stats carry only a redacted room prefix; match it
+            // against the full session id and display prefixes on both sides.
+            val sessionId = SassyTalkNative.getSessionId()
+            val sessionRoom = roomPrefix(sessionId)
             val cell = parseCellularStats(SassyTalkNative.cellularGetStats())
             val kotlinWs = walkieService?.pttCoordinator?.cellularClient?.isConnected() == true
             val nativeLive = try { SassyTalkNative.hasLiveAudioPath() } catch (_: Throwable) { false }
@@ -83,8 +94,7 @@ object DiagnosticsCollector {
             val peers = walkieService?.pttCoordinator?.peerIds?.value?.size ?: 0
             val users = try { SassyTalkNative.getUsers().size } catch (_: Throwable) { 0 }
             val channel = try { SassyTalkNative.getChannel() } catch (_: Throwable) { 0 }
-            val roomMatch = sessionRoom.isEmpty() || cell.room.isEmpty() ||
-                sessionRoom == roomPrefix(cell.room)
+            val roomMatch = roomsMatch(sessionId, cell.room) != false
             val jitterFrames = try {
                 SassyTalkNative.getJitterPrebufferFrames()
             } catch (_: Throwable) { 0 }
@@ -133,9 +143,8 @@ object DiagnosticsCollector {
         fun line(k: String, v: Any?) { sb.append(String.format("%-22s : %s%n", k, v)) }
 
         val prefs = context.getSharedPreferences("sassy_settings", Context.MODE_PRIVATE)
-        val sessionRoom = try {
-            SassyTalkNative.getSessionId()?.let(::roomPrefix)
-        } catch (_: Throwable) { null }
+        val sessionId = try { SassyTalkNative.getSessionId() } catch (_: Throwable) { null }
+        val sessionRoom = sessionId?.let(::roomPrefix)
         val cell = parseCellularStats(
             try { SassyTalkNative.cellularGetStats() } catch (_: Throwable) { "{}" },
         )
@@ -162,10 +171,10 @@ object DiagnosticsCollector {
         line("---", "--- Relay room ---")
         line("session_id", sessionRoom ?: "(none)")
         line("cellular room", roomPrefix(cell.room).ifEmpty { "(none)" })
-        line("room match", when {
-            sessionRoom.isNullOrEmpty() || cell.room.isEmpty() -> "n/a"
-            sessionRoom == roomPrefix(cell.room) -> "YES"
-            else -> "NO — audio may be on wrong room"
+        line("room match", when (roomsMatch(sessionId, cell.room)) {
+            null -> "n/a"
+            true -> "YES"
+            false -> "NO — audio may be on wrong room"
         })
         line("cellular state", cell.state.ifEmpty { "?" })
         line("WS connected", wsOk)
