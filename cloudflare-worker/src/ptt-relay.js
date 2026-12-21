@@ -24,6 +24,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { listPresence, dropPresence, getPresenceVersion } from "./presence.js";
 import { routeWakePush, anyWakeTransportConfigured } from "./wake-push.js";
+import { verifyCapabilityIdentity, secretsFor, keyIdFor } from "./relay-auth.js";
 
 const MAX_PEERS_PER_ROOM = 16;
 const MAX_DEVICE_NAME_LEN = 100;
@@ -76,6 +77,54 @@ const EMERGENCY_RATE_EXEMPT_MS = 500;
 // for this long. Beacons repeat every 5 s, so this stays armed while the
 // emergency is live and lapses a minute after stand-down.
 const EMERGENCY_WAKE_WINDOW_MS = 60_000;
+
+// Token lifetime on a live socket. The token is checked at upgrade; current
+// clients never re-authenticate in-band, so a socket is allowed to outlive its
+// token by TOKEN_OVERRUN_SEC before the sweeper closes it. A client that sends
+// {"type":"reauth","token":...} with a fresh token extends its socket. A
+// socket admitted by a key that has since left the active set (AUTH_SECRET
+// rotated and the previous-key window closed) is closed at the next sweep.
+// Both closes use 1001, which every client treats as "reconnect", and a
+// reconnect fetches a fresh token. Neither close runs while the room has a
+// live emergency.
+export const TOKEN_OVERRUN_SEC = 6 * 60 * 60;
+export const REAUTH_CLOSE_CODE = 1001;
+
+/**
+ * Why a socket's authorization has lapsed, or null when it is still good.
+ * Sockets admitted before expiry/key tracking existed carry neither field
+ * and are left alone. An empty active-key set means AUTH_SECRET is unset, a
+ * misconfiguration that must not drop every live socket.
+ */
+export function authLapse(session, nowSec, activeKeyIds) {
+  if (!session) return null;
+  if (Number.isFinite(session.tokenExpSec) &&
+      nowSec > session.tokenExpSec + TOKEN_OVERRUN_SEC) {
+    return "Token expired";
+  }
+  if (session.keyId && activeKeyIds && activeKeyIds.size > 0 &&
+      !activeKeyIds.has(session.keyId)) {
+    return "Key rotated";
+  }
+  return null;
+}
+
+// Rate-limit relief for small control frames (PTT_STOP, floor release, ...).
+// When a sender's bucket is empty, up to this many control-shaped frames of
+// at most CONTROL_EXEMPT_MAX_BYTES (a sealed PTT_STOP_V2 is 48 B) per second
+// still go through, so a release is not lost and peers are not left showing a
+// stuck talker.
+const CONTROL_EXEMPT_PER_SEC = 10;
+const CONTROL_EXEMPT_MAX_BYTES = 64;
+// At most one {"type":"rate_limited"} notice per socket per this interval.
+const RATE_NOTICE_INTERVAL_MS = 1_000;
+
+/** UTF-8 byte length of a text frame, without encoding short strings. */
+export function textByteLength(str) {
+  // Every UTF-16 unit encodes to at most 3 bytes.
+  if (str.length * 3 <= MAX_INBOUND_FRAME_BYTES) return str.length;
+  return new TextEncoder().encode(str).byteLength;
+}
 
 /**
  * True for an authenticated control envelope whose (GCM-AAD-bound) hint says
@@ -409,6 +458,9 @@ export class PttRoom extends DurableObject {
     const tokenVersion = Number.parseInt(
       request.headers.get("X-Sassy-Token-Version") || "0", 10,
     ) || 0;
+    const tokenExpRaw = Number.parseInt(request.headers.get("X-Sassy-Token-Exp") || "", 10);
+    const tokenExpSec = Number.isSafeInteger(tokenExpRaw) ? tokenExpRaw : null;
+    const keyId = request.headers.get("X-Sassy-Key-Id") || "";
     // Also remember which room this DO is — needed when firing FCM pushes.
     if (!this.roomId && roomParam) {
       this.roomId = roomParam;
@@ -421,6 +473,8 @@ export class PttRoom extends DurableObject {
       peer,
       authClass,
       tokenVersion,
+      tokenExpSec,
+      keyId,
       joinedAt: Date.now(),
       lastSeenMs: Date.now(),
       // Per-socket sliding-window rate limit state. Re-initialised on every
@@ -502,7 +556,7 @@ export class PttRoom extends DurableObject {
     }
 
     // Size cap before anything copies, parses or fans the frame out.
-    const inboundSize = typeof message === "string" ? message.length : message.byteLength;
+    const inboundSize = typeof message === "string" ? textByteLength(message) : message.byteLength;
     if (inboundSize > MAX_INBOUND_FRAME_BYTES) {
       this.markClosing(ws);
       try { ws.close(1009, "Frame too large"); } catch { /* already closed */ }
@@ -526,19 +580,31 @@ export class PttRoom extends DurableObject {
         RATE_BURST_TOKENS,
         (rlSession.rateTokens ?? RATE_BURST_TOKENS) + (elapsedMs * MAX_MESSAGES_PER_SEC) / 1000,
       );
-      let emergencyExempt = false;
+      let bucketExempt = false;
       if (rlSession.rateTokens < 1 && typeof message !== "string") {
         const view = message instanceof ArrayBuffer
           ? new Uint8Array(message)
           : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
-        if (looksLikeEmergency(view) &&
+        const emergency = looksLikeEmergency(view);
+        if (emergency &&
             now - (rlSession.lastEmergencyExemptMs || 0) >= EMERGENCY_RATE_EXEMPT_MS) {
           // A distress beacon is never soft-dropped for rate.
           rlSession.lastEmergencyExemptMs = now;
-          emergencyExempt = true;
+          bucketExempt = true;
+        } else if (!emergency && view.length <= CONTROL_EXEMPT_MAX_BYTES &&
+                   isControlFrameShape(view)) {
+          // Small control frame: forward within its own per-window budget.
+          if (rlSession.controlExemptWindowMs !== rlSession.windowStartMs) {
+            rlSession.controlExemptWindowMs = rlSession.windowStartMs;
+            rlSession.controlExemptCount = 0;
+          }
+          if (rlSession.controlExemptCount < CONTROL_EXEMPT_PER_SEC) {
+            rlSession.controlExemptCount++;
+            bucketExempt = true;
+          }
         }
       }
-      if (rlSession.rateTokens < 1 && !emergencyExempt) {
+      if (rlSession.rateTokens < 1 && !bucketExempt) {
         // Bucket empty: this sender has outrun the sustained rate for long
         // enough to spend its whole burst allowance. msgCount now counts
         // only over-limit frames in the current window.
@@ -550,9 +616,16 @@ export class PttRoom extends DurableObject {
           return;
         }
         this.droppedRateLimited++;
+        // The sender is plainly alive; a dropped frame must not let the
+        // sweeper reap it as stale.
+        rlSession.lastSeenMs = now;
+        if (now - (rlSession.lastRateNoticeMs || 0) >= RATE_NOTICE_INTERVAL_MS) {
+          rlSession.lastRateNoticeMs = now;
+          try { ws.send(JSON.stringify({ type: "rate_limited" })); } catch { /* peer gone */ }
+        }
         return; // soft-drop this frame; keep the socket
       }
-      if (!emergencyExempt) rlSession.rateTokens -= 1;
+      if (!bucketExempt) rlSession.rateTokens -= 1;
     }
 
     if (typeof message !== "string") {
@@ -679,6 +752,8 @@ export class PttRoom extends DurableObject {
         try {
           ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
         } catch { /* peer gone */ }
+      } else if (parsed.type === "reauth") {
+        await this.handleReauth(ws, parsed.token);
       } else if (PRIVILEGED_TEXT_CONTROLS.has(parsed.type)) {
         const sess = this.sessions.get(ws);
         if (!sess || sess.authClass !== "terminal" || sess.tokenVersion < 2) {
@@ -703,6 +778,47 @@ export class PttRoom extends DurableObject {
     } catch {
       // Ignore malformed JSON
     }
+  }
+
+  /**
+   * In-band token refresh: {"type":"reauth","token":"<fresh /auth token>"}.
+   * The token must verify for this room under an active key and keep the
+   * socket's identity (same version, auth class and, for v2, peer). On success
+   * the socket's expiry and key id move to the new token's.
+   */
+  async handleReauth(ws, token) {
+    const sess = this.sessions.get(ws);
+    const reply = (obj) => { try { ws.send(JSON.stringify(obj)); } catch { /* peer gone */ } };
+    if (!sess || !this.roomId || typeof token !== "string") {
+      reply({ type: "error", code: "reauth_failed" });
+      return;
+    }
+    const secrets = secretsFor(this.env || {});
+    const identity = await verifyCapabilityIdentity(token, this.roomId, secrets);
+    const sameIdentity = !identity.error &&
+      identity.authClass === sess.authClass &&
+      identity.version === sess.tokenVersion &&
+      (identity.version !== 2 || identity.peer === sess.peer);
+    if (!sameIdentity) {
+      reply({ type: "error", code: "reauth_failed" });
+      return;
+    }
+    sess.tokenExpSec = identity.expSec;
+    sess.keyId = await keyIdFor(secrets[identity.keyIndex]);
+    sess.lastSeenMs = Date.now();
+    try { ws.serializeAttachment(sess); } catch { /* socket gone */ }
+    reply({ type: "reauth_ok", expires_at: identity.expSec });
+  }
+
+  /** Ids of the currently active signing keys; recomputed when they change. */
+  async activeKeyIds() {
+    const secrets = secretsFor(this.env || {});
+    const sig = secrets.join("\n");
+    if (!this.keyIdCache || this.keyIdCache.sig !== sig) {
+      const ids = new Set(await Promise.all(secrets.map((k) => keyIdFor(k))));
+      this.keyIdCache = { sig, ids };
+    }
+    return this.keyIdCache.ids;
   }
 
   /**
@@ -737,6 +853,11 @@ export class PttRoom extends DurableObject {
   async alarm() {
     const now = Date.now();
     let liveCount = 0;
+    // Authorization lapses are not enforced while the room has a live
+    // emergency: a forced reconnect must never cut into distress traffic.
+    const emergencyLive = now <= (this.emergencyWakeUntilMs || 0);
+    const keyIds = emergencyLive ? null : await this.activeKeyIds();
+    const nowSec = Math.floor(now / 1000);
 
     for (const ws of this.ctx.getWebSockets()) {
       if (!this.sessions.has(ws)) {
@@ -756,6 +877,14 @@ export class PttRoom extends DurableObject {
         this.announcePartnerOffline(ws, session);
         try { ws.serializeAttachment({ ...session, offlineNotified: true }); } catch {}
         try { ws.close(1001, "Heartbeat stale"); } catch {}
+        this.sessions.delete(ws);
+      } else if (keyIds && authLapse(session, nowSec, keyIds)) {
+        // Same close path as a stale socket: peers are told it left, and the
+        // client reconnects with a freshly fetched token.
+        this.bufferUntilMs = now + BUFFER_TTL_MS;
+        this.announcePartnerOffline(ws, session);
+        try { ws.serializeAttachment({ ...session, offlineNotified: true }); } catch {}
+        try { ws.close(REAUTH_CLOSE_CODE, authLapse(session, nowSec, keyIds)); } catch {}
         this.sessions.delete(ws);
       } else {
         liveCount++;

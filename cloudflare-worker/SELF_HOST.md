@@ -77,6 +77,11 @@ openssl rand -hex 32 | npx wrangler secret put AUTH_SECRET
 npx wrangler secret put FCM_SERVICE_ACCOUNT_JSON
 ```
 
+The `LICENSES` D1 database and the `LICENSE_*` secrets in `wrangler.toml` serve
+only the direct-distribution license endpoints (`/license/*`). They are
+optional for a self-hosted relay: leave them out and those endpoints answer
+503 while `/ws`, `/auth`, `/presence` and `/share` work normally.
+
 `AUTH_SECRET` is the only relay-auth secret. The proof flow deliberately reuses
 it; do not create or commit a second key. `SHARES` is also used for short-lived
 proof-nonce replay records.
@@ -148,6 +153,11 @@ Verify:
 curl https://relay.example.org/health
 # → {"service":"sassytalk-relay","status":"ok","max_peers_per_room":16}
 ```
+
+`"status":"degraded"` means a setting is missing: HTTP 503 when the relay
+cannot serve `/ws` (no `AUTH_SECRET` or Durable Object binding), HTTP 200 when
+only the `SHARES` KV namespace is missing. The response never names the
+setting; run `npx wrangler tail` and request `/health` to see it in the log.
 
 ## 5. Point the app at your relay
 

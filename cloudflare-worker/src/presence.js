@@ -18,9 +18,21 @@
  * nothing behind for long.
  *
  * KV layout (all under the SHARES binding):
- *   presence:<roomId>:<peerId>   value = token
- *     metadata = { peer, token, platform }
+ *   presence2:<enc(roomId)>:<enc(peerId)>   value = token
+ *     metadata = { peer, token, platform, ts }
  *   presence-ver:<roomId>        value = monotonically-increasing version int
+ *
+ * enc() is encodeURIComponent, which escapes ':' so neither component can
+ * contain the separator and one room's prefix can never match another room's
+ * rows. Rows written by older relays used the unescaped layout
+ * `presence:<roomId>:<peerId>`; those are still read (and cleaned up on
+ * re-register / unregister) but only when their metadata proves which room
+ * and peer they belong to. They expire within PRESENCE_TTL_SEC of the deploy,
+ * after which the legacy read can be removed.
+ *
+ * Rows per room are capped at MAX_PRESENCE_PER_ROOM; registering a new peer
+ * beyond that evicts the least recently registered row (clients re-register
+ * on every connect, so live installs stay fresh and stale installs go first).
  */
 
 import { verifyCapabilityIdentity, extractToken, isValidRoomId, secretsFor } from "./relay-auth.js";
@@ -39,11 +51,22 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
-const presenceKey = (roomId, peerId) => `presence:${roomId}:${peerId}`;
-const presencePrefix = (roomId) => `presence:${roomId}:`;
+// Twice the room's live capacity (MAX_PEERS_PER_ROOM = 16 in ptt-relay.js):
+// room for every member plus a reinstall or two each.
+export const MAX_PRESENCE_PER_ROOM = 32;
+
+const enc = (s) => encodeURIComponent(s);
+export const presenceKey = (roomId, peerId) => `presence2:${enc(roomId)}:${enc(peerId)}`;
+const presencePrefix = (roomId) => `presence2:${enc(roomId)}:`;
+const legacyPresenceKey = (roomId, peerId) => `presence:${roomId}:${peerId}`;
+const legacyPresencePrefix = (roomId) => `presence:${roomId}:`;
 const versionKey = (roomId) => `presence-ver:${roomId}`;
 
-const isValidPeer = (p) => typeof p === "string" && p.length > 0 && p.length <= MAX_PEER_ID_LEN;
+// encodeURIComponent throws on lone surrogates; such a peer id is rejected.
+const isValidPeer = (p) => {
+  if (typeof p !== "string" || p.length === 0 || p.length > MAX_PEER_ID_LEN) return false;
+  try { encodeURIComponent(p); return true; } catch { return false; }
+};
 const isValidToken = (t) => typeof t === "string" && t.length > 0 && t.length <= MAX_TOKEN_LEN;
 
 /**
@@ -89,12 +112,30 @@ async function registerPresence(request, env) {
     return json({ error: "Token peer identity mismatch" }, 403);
   }
 
+  await enforceRoomCap(env, room, peer);
   await env.SHARES.put(presenceKey(room, peer), token, {
     expirationTtl: PRESENCE_TTL_SEC,
-    metadata: { peer, token, platform },
+    metadata: { peer, token, platform, ts: Date.now() },
   });
+  await deleteLegacyRow(env, room, peer);
   await bumpVersion(env, room);
   return json({ ok: true });
+}
+
+/**
+ * Keep a room at most MAX_PRESENCE_PER_ROOM rows once `peer` is (re)written.
+ * Re-registering an existing peer never evicts anyone. KV list is eventually
+ * consistent, so the cap is approximate under concurrent registrations.
+ */
+async function enforceRoomCap(env, room, peer) {
+  const rows = await listRows(env, room);
+  if (rows.some((r) => r.peer === peer)) return;
+  const excess = rows.length - (MAX_PRESENCE_PER_ROOM - 1);
+  if (excess <= 0) return;
+  rows.sort((a, b) => a.ts - b.ts);
+  for (const victim of rows.slice(0, excess)) {
+    await env.SHARES.delete(victim.key);
+  }
 }
 
 async function unregisterPresence(request, env) {
@@ -119,40 +160,90 @@ async function unregisterPresence(request, env) {
 }
 
 /**
- * List all registered (peer, token, platform) rows for a room. Used by the
- * DO's wake fan-out. Reads from KV list metadata so a 16-peer room costs a
- * single list() call rather than 16 gets. platform defaults to "fcm".
+ * List registered (peer, token, platform) rows for a room, most recently
+ * registered first and at most MAX_PRESENCE_PER_ROOM. Used by the DO's wake
+ * fan-out. Reads only KV list metadata, so the cost is list calls, never a
+ * get per row. platform defaults to "fcm".
  */
 export async function listPresence(env, roomId) {
   if (!env || !env.SHARES || !roomId) return [];
+  const rows = await listRows(env, roomId);
+  rows.sort((a, b) => b.ts - a.ts);
+  return rows.slice(0, MAX_PRESENCE_PER_ROOM)
+    .map(({ peer, token, platform }) => ({ peer, token, platform }));
+}
+
+/**
+ * Every row for the room: { key, peer, token, platform, ts }. Rows under the
+ * current layout first; legacy rows are added only when their metadata names
+ * a peer whose legacy key for THIS room is exactly the listed key (a row of
+ * room "R:x" listed under prefix "presence:R:" fails that check) and the peer
+ * has no current-layout row. Legacy rows without metadata cannot be
+ * attributed to a room and are skipped; they expire on their own.
+ */
+async function listRows(env, roomId) {
+  const rows = [];
+  const seen = new Set();
+  for (const k of await listKeys(env, presencePrefix(roomId))) {
+    const md = k.metadata;
+    if (!md || typeof md.peer !== "string" || !md.token) continue;
+    if (k.name !== presenceKey(roomId, md.peer) || seen.has(md.peer)) continue;
+    seen.add(md.peer);
+    rows.push(rowFrom(k.name, md));
+  }
+  for (const k of await listKeys(env, legacyPresencePrefix(roomId))) {
+    const md = k.metadata;
+    if (!md || typeof md.peer !== "string" || !md.token) continue;
+    if (k.name !== legacyPresenceKey(roomId, md.peer) || seen.has(md.peer)) continue;
+    seen.add(md.peer);
+    rows.push(rowFrom(k.name, md));
+  }
+  return rows;
+}
+
+function rowFrom(key, md) {
+  return {
+    key,
+    peer: md.peer,
+    token: md.token,
+    platform: md.platform === "apns" ? "apns" : "fcm",
+    ts: Number.isFinite(md.ts) ? md.ts : 0,
+  };
+}
+
+// Pages are bounded: the cap keeps real rooms far below one page, so a
+// runaway prefix cannot turn one wake into unbounded list calls.
+const MAX_LIST_PAGES = 4;
+async function listKeys(env, prefix) {
   const out = [];
   let cursor;
+  let pages = 0;
   do {
-    const res = await env.SHARES.list({ prefix: presencePrefix(roomId), cursor, limit: 1000 });
-    for (const k of res.keys) {
-      const md = k.metadata;
-      if (md && md.peer && md.token) {
-        out.push({
-          peer: md.peer,
-          token: md.token,
-          platform: md.platform === "apns" ? "apns" : "fcm",
-        });
-      } else {
-        // Older row written without metadata — fall back to a value read.
-        const peer = k.name.slice(presencePrefix(roomId).length);
-        const token = await env.SHARES.get(k.name);
-        if (peer && token) out.push({ peer, token, platform: "fcm" });
-      }
-    }
+    const res = await env.SHARES.list({ prefix, cursor, limit: 1000 });
+    out.push(...res.keys);
     cursor = res.list_complete ? undefined : res.cursor;
-  } while (cursor);
+  } while (cursor && ++pages < MAX_LIST_PAGES);
   return out;
+}
+
+/**
+ * Delete the legacy-layout row for (roomId, peer) only if its metadata shows
+ * it is that peer's row: under the old layout the same key could also be
+ * another room's row for a peer id containing ':'.
+ */
+async function deleteLegacyRow(env, roomId, peer) {
+  const key = legacyPresenceKey(roomId, peer);
+  const { value, metadata } = await env.SHARES.getWithMetadata(key);
+  if (value && metadata && metadata.peer === peer) {
+    await env.SHARES.delete(key);
+  }
 }
 
 /** Remove a single presence row and bump the room version. */
 export async function dropPresence(env, roomId, peer) {
   if (!env || !env.SHARES || !roomId || !peer) return;
   await env.SHARES.delete(presenceKey(roomId, peer));
+  await deleteLegacyRow(env, roomId, peer);
   await bumpVersion(env, roomId);
 }
 
