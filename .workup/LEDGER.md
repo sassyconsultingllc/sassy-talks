@@ -16,7 +16,7 @@ fixed or decided.
 | Fixed on this branch or PR #26 | 63 | 33 |
 | Already fixed when re-checked (wave 2) | 2 | 0 |
 | Mitigated (panic=abort kept; the poisoned-lock abort path removed) | 1 | 1 |
-| Owner decision pending (product, protocol, key rotation, production) | 6 | 4 |
+| Owner decision pending (protocol, key rotation, production) | 5 | 3 |
 | Open: medium and low, next waves | about 298 | 0 |
 
 ## Fixed (by area)
@@ -39,6 +39,7 @@ fixed or decided.
 | Relay push | Wake registrations kept on provider config errors | b16676d |
 | Native teardown (wave 2) | Shutdown and audio release always complete; failed spawn leaves no orphan thread; failed sends back off instead of disabling TX; session clear wipes room id and handshakes; room ids redacted in logs and stats | 1c135a2, 5c37632 |
 | Relay (wave 2) | Collision-free presence keys, 32-row cap; sockets re-authenticate after token expiry or key rotation without cutting a transmission or an SOS; health endpoint names nothing; UTF-8 frame sizes; rate-limited senders stay live | 11c7d9a, 5c37632 |
+| License gate (owner decision 2026-12-21) | SOS send and receive work with no license; transports always connect; voice RX and PTT locked in native while unlicensed | see git log |
 | Store (site repo) | Paid buyers no longer stranded; app products never get an unusable website key | PR #26 |
 
 ## RESWEEP

@@ -743,6 +743,11 @@ class PttCoordinator(
         // while we slept, re-dial now instead of talking into it. The bearer
         // check below then reports the truth for this press.
         try { cellularClient?.reviveIfStale("ptt") } catch (_: Throwable) {}
+        if (SassyTalkNative.voiceLocked) {
+            _pttRejectReason.value = "Unlock to talk. SOS still works."
+            Log.i(TAG, "PTT blocked: voice locked (no license or trial)")
+            return false
+        }
         if (FloorArbitration.shouldBlockLocal(floorPeerId != null, selfEmergencyActive.value)) {
             _pttRejectReason.value = "Channel busy"
             Log.i(TAG, "PTT blocked by authenticated busy-channel state")

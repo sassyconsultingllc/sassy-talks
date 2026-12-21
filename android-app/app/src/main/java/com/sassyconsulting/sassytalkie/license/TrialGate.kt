@@ -80,6 +80,23 @@ object TrialGate {
         Entitlements.isUnlockedCached(context) || inTrial(context)
 
     /**
+     * May the transports connect? Always: SOS send and receive must work with
+     * no license or trial, so a lapsed family member is never silent in an
+     * emergency. What the license gates is voice ([voiceLocked]), enforced in
+     * native code so no UI path can bypass it.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun mayConnect(context: Context): Boolean = true
+
+    /** True while voice talk and listening are locked (no license, trial spent). */
+    fun voiceLocked(context: Context): Boolean = !mayUseRadio(context)
+
+    /** Push the current voice lock into native. Call after native init and on any entitlement change. */
+    fun applyVoiceLock(context: Context) {
+        com.sassyconsulting.sassytalkie.SassyTalkNative.setVoiceLocked(voiceLocked(context))
+    }
+
+    /**
      * Record that [sessionId] reached "at least one peer present".
      *
      * Idempotent per session id, and deliberately UNCONDITIONAL on entitlement.

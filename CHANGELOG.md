@@ -14,6 +14,10 @@ All notable changes to SassyTalkie. Format loosely follows
 Full security and reliability workup (PR #64). Ledger: `.workup/LEDGER.md`.
 
 ### Added
+- **SOS works without a license (Android):** when the trial is spent or a
+  license lapses, the radio stays connected in safety mode. SOS sends and
+  alerts as normal; voice talk and listening are locked in native code until
+  the app is unlocked. A banner explains this, with an Unlock button.
 - **SOS on every platform:** iOS and desktop now receive and show a peer's
   SOS (banner, alert sound, time-sensitive notification on iOS). Android
   raises an alarm-class notification per sender.

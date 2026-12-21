@@ -179,7 +179,10 @@ fun AppNavigation(
                     // waits until 5 sessions have actually had a peer in them.
                     com.sassyconsulting.sassytalkie.license.TrialGate.mayUseRadio(context)
                 }
-                if (!entitled) {
+                // Locked with a live channel: stay on the radio in safety mode
+                // (SOS sends and alerts; voice is locked in native). Locked
+                // with no channel: the paywall.
+                if (!entitled && !boot.sessionActive) {
                     currentScreen = Screen.Gate
                 }
                 nativeReady = true
@@ -318,18 +321,25 @@ fun AppNavigation(
         // undoing the trial from a background coroutine.
         val mayUse = ok || com.sassyconsulting.sassytalkie.license.TrialGate.inTrial(context)
         entitled = mayUse
-        if (!mayUse) currentScreen = Screen.Gate
+        withContext(Dispatchers.IO) {
+            com.sassyconsulting.sassytalkie.license.TrialGate.applyVoiceLock(context)
+        }
+        val hasChannel = withContext(Dispatchers.IO) {
+            !SassyTalkNative.getSessionId().isNullOrBlank()
+        }
+        if (!mayUse && !hasChannel) currentScreen = Screen.Gate
     }
 
     // Wait for both native init and the service binding before starting BLE/RFCOMM.
-    // Keyed on `entitled` too: initBleTransport refuses while locked, and v3.1.5
+    // Keyed on `entitled` too (it used to gate this; transports now run while
+    // locked so SOS works, but a change still retries). v3.1.5
     // latched bleReady=true on that refusal — PttCoordinator then never existed
     // for the whole session and the on-screen PTT went permanently dead. Only
     // latch on actual success; a false return (locked / BT off / no permission)
     // retries when the keys change, and MainScreen re-attempts on mount.
     LaunchedEffect(nativeReady, walkieService, entitled) {
         val service = walkieService
-        if (nativeReady && entitled && service != null && !bleReady) {
+        if (nativeReady && service != null && !bleReady) {
             bleReady = withContext(Dispatchers.IO) {
                 service.initBleTransport()
             }
@@ -392,8 +402,11 @@ fun AppNavigation(
     // of curiosity with sessions still left must be able to get back to the
     // radio. Escapable ONLY while the trial is unspent; once it is gone the
     // gate is final again.
+    // Also escapable with a live channel: a locked user goes back to the
+    // radio in safety mode, where SOS still works.
     val gateIsVoluntary = currentScreen == Screen.Gate &&
-        com.sassyconsulting.sassytalkie.license.TrialGate.inTrial(context)
+        (com.sassyconsulting.sassytalkie.license.TrialGate.inTrial(context) ||
+            !SassyTalkNative.getSessionId().isNullOrBlank())
     BackHandler(
         enabled = currentScreen != Screen.Auth &&
             currentScreen != Screen.Profile &&
@@ -474,12 +487,37 @@ fun AppNavigation(
 
     val goTab: (Tab) -> Unit = { currentScreen = it.screen }
     when (currentScreen) {
-        Screen.Gate -> Entitlements.GateScreen(
+        Screen.Gate -> Box(modifier = Modifier.fillMaxSize()) {
+          Entitlements.GateScreen(
             onUnlocked = {
                 entitled = true
-                currentScreen = if (!profileSetState) Screen.Profile else Screen.Auth
+                com.sassyconsulting.sassytalkie.license.TrialGate.applyVoiceLock(context)
+                currentScreen = when {
+                    !profileSetState -> Screen.Profile
+                    !SassyTalkNative.getSessionId().isNullOrBlank() -> Screen.Main
+                    else -> Screen.Auth
+                }
             },
-        )
+          )
+          // A locked user with a channel can always get back to the radio,
+          // where SOS still sends and alerts.
+          if (gateIsVoluntary && !entitled) {
+              TextButton(
+                  onClick = { currentScreen = Screen.Main },
+                  modifier = Modifier
+                      .align(Alignment.BottomCenter)
+                      .navigationBarsPadding()
+                      .padding(bottom = 12.dp),
+              ) {
+                  Text(
+                      "Back to radio (SOS works while locked)",
+                      color = Cyan,
+                      fontSize = 14.sp,
+                      fontWeight = FontWeight.Bold,
+                  )
+              }
+          }
+        }
         Screen.Profile -> ProfileScreen(
             onDone = { currentScreen = Screen.Auth },
             showBackButton = false

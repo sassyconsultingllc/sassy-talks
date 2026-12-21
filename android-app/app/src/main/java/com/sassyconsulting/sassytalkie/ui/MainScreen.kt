@@ -39,6 +39,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.sassyconsulting.sassytalkie.RelayConnectionState
 import com.sassyconsulting.sassytalkie.SassyTalkNative
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import com.sassyconsulting.sassytalkie.SessionShareLink
 import com.sassyconsulting.sassytalkie.TranscriptionBridge
 import com.sassyconsulting.sassytalkie.WalkieService
@@ -196,11 +199,13 @@ fun MainScreen(
     // moment the count can change — see TrialGate.noteQualifyingSession above.
     var trialWarn by remember { mutableStateOf(false) }
     var trialLeft by remember { mutableIntStateOf(0) }
+    var voiceLocked by remember { mutableStateOf(SassyTalkNative.voiceLocked) }
     LaunchedEffect(trialPeerIds.isNotEmpty()) {
         withContext(Dispatchers.IO) {
             val warn = com.sassyconsulting.sassytalkie.license.TrialGate.shouldWarn(context)
             val left = com.sassyconsulting.sassytalkie.license.TrialGate.sessionsRemaining(context)
-            withContext(Dispatchers.Main) { trialWarn = warn; trialLeft = left }
+            val locked = com.sassyconsulting.sassytalkie.license.TrialGate.voiceLocked(context)
+            withContext(Dispatchers.Main) { trialWarn = warn; trialLeft = left; voiceLocked = locked }
         }
     }
 
@@ -432,7 +437,10 @@ fun MainScreen(
         // Trial countdown. Shown only for the last two free sessions: the
         // paywall used to arrive with no warning at all, and a countdown from
         // five would nag someone who has barely started.
-        if (trialWarn) {
+        if (voiceLocked) {
+            VoiceLockedBanner(onUnlock = onShowUpgrade)
+            Spacer(modifier = Modifier.height(6.dp))
+        } else if (trialWarn) {
             TrialCountdownBanner(sessionsLeft = trialLeft, onUpgrade = onShowUpgrade)
             Spacer(modifier = Modifier.height(6.dp))
         }
@@ -1638,6 +1646,42 @@ private fun PTTButton(
  * remember it later, but ignoring it costs them nothing until the count runs
  * out.
  */
+/** Safety mode: no license or trial. Voice is locked; SOS sends and alerts. */
+@Composable
+private fun VoiceLockedBanner(onUnlock: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+        colors = CardDefaults.cardColors(containerColor = SurfaceBg),
+        shape = RoundedCornerShape(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Default.Info,
+                contentDescription = null,
+                tint = Orange,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Voice is locked. SOS still sends and alerts.",
+                color = TextGray,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = onUnlock,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            ) {
+                Text("Unlock", color = Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
 @Composable
 private fun TrialCountdownBanner(sessionsLeft: Int, onUpgrade: () -> Unit) {
     Card(

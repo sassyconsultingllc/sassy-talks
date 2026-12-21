@@ -569,6 +569,9 @@ impl StateMachine {
     // ── PTT ──
 
     pub fn on_ptt_press(&self) -> Result<(), String> {
+        if crate::audio::voice_locked() {
+            return Err("voice is locked until the app is unlocked".to_string());
+        }
         self.ptt_pressed.store(true, Ordering::SeqCst);
         *self.state.lock_or_recover() = AppState::Transmitting;
         info!("PTT pressed");

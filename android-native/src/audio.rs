@@ -12,6 +12,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::audio_effects::AppliedEffects;
+
+/// Voice is locked while the app has no license or trial: received voice is
+/// not played and the microphone cannot be keyed. Emergency (SOS) control
+/// frames travel separately and are unaffected. Process-wide so it holds
+/// across audio-engine re-creation.
+static VOICE_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Set by the app from its license state.
+pub fn set_voice_locked(locked: bool) {
+    VOICE_LOCKED.store(locked, Ordering::SeqCst);
+}
+
+/// True while voice is locked (see [`set_voice_locked`]).
+pub fn voice_locked() -> bool {
+    VOICE_LOCKED.load(Ordering::SeqCst)
+}
 use crate::jni_bridge::{AndroidAudioRecord, AndroidAudioTrack};
 
 /// Audio configuration constants
@@ -478,7 +494,8 @@ impl AudioEngine {
         // Report it as consumed so the RX/decoder pipeline advances normally, and
         // skip the write-seq/last-write bookkeeping so muted frames aren't counted
         // as RX activity (no false "RX intrusion" while we hold the channel).
-        if self.rx_muted.load(Ordering::Relaxed) {
+        // Locked voice is dropped the same way.
+        if self.rx_muted.load(Ordering::Relaxed) || voice_locked() {
             return Ok(buffer.len());
         }
         // One writer at a time — RX thread + BT JNI must not interleave.
@@ -770,6 +787,14 @@ mod tests {
         let recovered = AudioFrame::from_bytes(&bytes).unwrap();
         assert_eq!(recovered.samples, frame.samples);
         assert_eq!(recovered.timestamp, 12345678);
+    }
+
+    #[test]
+    fn voice_lock_toggles() {
+        set_voice_locked(true);
+        assert!(voice_locked());
+        set_voice_locked(false);
+        assert!(!voice_locked());
     }
 
     #[test]

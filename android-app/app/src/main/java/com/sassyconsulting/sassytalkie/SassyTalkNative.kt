@@ -1026,6 +1026,21 @@ object SassyTalkNative {
      * while the local user is transmitting so the remote stream can't feed back
      * into the hot mic. Preserves the user's configured gain (restored on unmute).
      */
+    /**
+     * Lock voice from the license state: received voice is not played and PTT
+     * is refused in native code. SOS frames are unaffected.
+     */
+    @Volatile
+    var voiceLocked: Boolean = false
+        private set
+
+    fun setVoiceLocked(locked: Boolean) {
+        voiceLocked = locked
+        try { nativeSetVoiceLocked(locked) } catch (e: Throwable) {
+            Log.e(TAG, "setVoiceLocked failed: ${e.message}")
+        }
+    }
+
     fun setRxMuted(muted: Boolean) {
         if (!initialized) return
         try { nativeSetRxMuted(muted) } catch (e: Exception) {
@@ -1612,6 +1627,7 @@ object SassyTalkNative {
     @JvmStatic private external fun nativeSetRxGainX100(x100: Int)
     @JvmStatic private external fun nativeGetRxGainX100(): Int
     @JvmStatic private external fun nativeSetRxMuted(muted: Boolean)
+    @JvmStatic private external fun nativeSetVoiceLocked(locked: Boolean)
     @JvmStatic private external fun nativeSetSpeakerphone(on: Boolean): Boolean
     @JvmStatic private external fun nativeSetSpeakerPreference(on: Boolean)
     @JvmStatic private external fun nativeReassertRxRoute(): Boolean

@@ -352,7 +352,7 @@ class WalkieService : Service() {
         val micGranted = androidx.core.content.ContextCompat.checkSelfPermission(
             this, android.Manifest.permission.RECORD_AUDIO,
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        val entitled = com.sassyconsulting.sassytalkie.license.TrialGate.mayUseRadio(this)
+        val entitled = com.sassyconsulting.sassytalkie.license.TrialGate.mayConnect(this)
         if (!micGranted || !entitled) {
             Log.i(TAG, "resumeRadio($reason) skipped: mic=$micGranted entitled=$entitled")
             return
@@ -373,7 +373,7 @@ class WalkieService : Service() {
         val connected = autoConnect.ensureConnected(this) {
             !destroyed &&
                 !SassyTalkNative.getSessionId().isNullOrBlank() &&
-                com.sassyconsulting.sassytalkie.license.TrialGate.mayUseRadio(this)
+                com.sassyconsulting.sassytalkie.license.TrialGate.mayConnect(this)
         }
         if (connected) {
             try { SassyTalkNative.setCacheMode(SassyTalkNative.CACHE_MODE_QUEUE) } catch (_: Throwable) {}
@@ -390,7 +390,7 @@ class WalkieService : Service() {
      * service brings the radio up itself through [resumeRadio].
      */
     private suspend fun kickCellularReconnect() {
-        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayUseRadio(this)) {
+        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayConnect(this)) {
             Log.i(TAG, "kickCellularReconnect: not entitled — skipping relay connect")
             return
         }
@@ -433,7 +433,7 @@ class WalkieService : Service() {
      * a service binder reference.
      */
     fun forceCellularReconnect() {
-        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayUseRadio(this)) {
+        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayConnect(this)) {
             Log.i(TAG, "forceCellularReconnect: not entitled — skipping relay connect")
             return
         }
@@ -628,7 +628,7 @@ class WalkieService : Service() {
     @Synchronized
     fun initBleTransport(): Boolean {
         if (destroyed) return false
-        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayUseRadio(this)) {
+        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayConnect(this)) {
             Log.i(TAG, "initBleTransport: not entitled — refusing to start BLE/RFCOMM")
             return false
         }

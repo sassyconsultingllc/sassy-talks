@@ -829,6 +829,10 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         warn!("PTT blocked: no connected peers (transport=None, BT=false)");
         return;
     }
+    if crate::audio::voice_locked() {
+        warn!("PTT blocked: voice is locked (no license or trial)");
+        return;
+    }
 
     guard.ptt_pressed.store(true, Ordering::SeqCst);
 
@@ -1054,6 +1058,18 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         }
     }
     100
+}
+
+/// JNI: lock or unlock voice from the app's license state. While locked,
+/// received voice is not played and PTT is refused; SOS frames are unaffected.
+#[no_mangle]
+pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nativeSetVoiceLocked(
+    _env: JNIEnv,
+    _class: JClass,
+    locked: jni::sys::jboolean,
+) {
+    crate::audio::set_voice_locked(locked != 0);
+    info!("Voice lock: {}", locked != 0);
 }
 
 /// JNI: Hard-mute or unmute RX playback (true half-duplex cut). Unlike
