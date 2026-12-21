@@ -39,7 +39,7 @@ fixed or decided.
 | Relay push | Wake registrations kept on provider config errors | b16676d |
 | Native teardown (wave 2) | Shutdown and audio release always complete; failed spawn leaves no orphan thread; failed sends back off instead of disabling TX; session clear wipes room id and handshakes; room ids redacted in logs and stats | 1c135a2, 5c37632 |
 | Relay (wave 2) | Collision-free presence keys, 32-row cap; sockets re-authenticate after token expiry or key rotation without cutting a transmission or an SOS; health endpoint names nothing; UTF-8 frame sizes; rate-limited senders stay live | 11c7d9a, 5c37632 |
-| License gate (owner decision 2026-12-21) | SOS send and receive work with no license; transports always connect; voice RX and PTT locked in native while unlicensed | see git log |
+| License gate (owner decision 2026-12-21) | SOS send and receive work with no license; transports always connect; voice RX and PTT locked in native while unlicensed | e4a8fc5, 9dc54dd |
 | Store (site repo) | Paid buyers no longer stranded; app products never get an unusable website key | PR #26 |
 
 ## RESWEEP
@@ -58,6 +58,8 @@ fixed or decided.
 | 10 | Verification of pass 9 against real client frame sizes | 1 high (enveloped heartbeats still kept rooms busy), 1 medium (control-frame rate exemption never applied); fixed by opcode hint |
 | 11 | Final check of liveness classification against every client's real frames | 1 low race fixed (10a6275); otherwise dry |
 | 12 | CI on head 10a6275 (Kotlin, Swift, Rust, worker, desktop) | dry: all green |
+| 13 | Independent review of the SOS license change | 1 high (trial spent mid-process never locked voice), 1 medium, 2 low; fixed (9dc54dd) |
+| 14 | CI on head 9dc54dd (Kotlin compile and JVM tests, Swift, Rust, worker, desktop) | dry: all green |
 
 Accepted residuals (documented, not fixed here): a malicious room member can
 impersonate another member's sender id because control envelopes use the
