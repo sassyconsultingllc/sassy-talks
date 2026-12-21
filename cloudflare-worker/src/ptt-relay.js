@@ -118,11 +118,12 @@ export function authLapse(session, nowSec, activeKeyIds) {
 // Rate-limit relief for small control frames (PTT_STOP, floor release, ...).
 // When a sender's bucket is empty, up to this many control-shaped frames of
 // at most CONTROL_EXEMPT_MAX_BYTES per second (a PTT_STOP_V2 inside the
-// authenticated envelope is about 100 B with a typical sender id)
+// authenticated envelope is 81 B plus the sender id plus the inner frame,
+// about 130 B with a 36-character install id)
 // still go through, so a release is not lost and peers are not left showing a
 // stuck talker.
 const CONTROL_EXEMPT_PER_SEC = 10;
-const CONTROL_EXEMPT_MAX_BYTES = 160;
+const CONTROL_EXEMPT_MAX_BYTES = 192;
 // At most one {"type":"rate_limited"} notice per socket per this interval.
 const RATE_NOTICE_INTERVAL_MS = 1_000;
 
@@ -890,7 +891,12 @@ export class PttRoom extends DurableObject {
     // emergency: a forced reconnect must never cut into distress traffic.
     const emergencyLive = now <= (this.emergencyWakeUntilMs || 0);
     const roomQuiet = now - (this.lastTrafficMs || 0) >= AUTH_CLOSE_QUIET_MS;
-    const keyIds = emergencyLive || !roomQuiet ? null : await this.activeKeyIds();
+    let keyIds = emergencyLive || !roomQuiet ? null : await this.activeKeyIds();
+    // Frames can arrive while the key ids are hashed: re-check before closing.
+    if (keyIds && (Date.now() - (this.lastTrafficMs || 0) < AUTH_CLOSE_QUIET_MS ||
+        Date.now() <= (this.emergencyWakeUntilMs || 0))) {
+      keyIds = null;
+    }
     let authClosesLeft = MAX_AUTH_CLOSES_PER_SWEEP;
     const nowSec = Math.floor(now / 1000);
 
