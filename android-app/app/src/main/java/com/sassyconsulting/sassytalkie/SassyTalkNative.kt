@@ -1020,27 +1020,31 @@ object SassyTalkNative {
         return try { nativeGetRxGainX100() / 100f } catch (_: Exception) { 1.0f }
     }
 
+    private val _voiceLockedFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    /** The voice lock as last applied to native, for UI that must match it. */
+    val voiceLockedFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _voiceLockedFlow
+
+    /** True while voice is locked (see [setVoiceLocked]). */
+    val voiceLocked: Boolean get() = _voiceLockedFlow.value
+
+    /**
+     * Lock voice from the license state: received voice is not played and PTT
+     * is refused in native code. SOS frames are unaffected.
+     */
+    fun setVoiceLocked(locked: Boolean) {
+        _voiceLockedFlow.value = locked
+        try { nativeSetVoiceLocked(locked) } catch (e: Throwable) {
+            Log.e(TAG, "setVoiceLocked failed: ${e.message}")
+        }
+    }
+
     /**
      * Hard-mute RX playback (true half-duplex cut). Unlike [setRxGain] (which
      * floors at 0.25×), this fully silences incoming audio — used to cut RX
      * while the local user is transmitting so the remote stream can't feed back
      * into the hot mic. Preserves the user's configured gain (restored on unmute).
      */
-    /**
-     * Lock voice from the license state: received voice is not played and PTT
-     * is refused in native code. SOS frames are unaffected.
-     */
-    @Volatile
-    var voiceLocked: Boolean = false
-        private set
-
-    fun setVoiceLocked(locked: Boolean) {
-        voiceLocked = locked
-        try { nativeSetVoiceLocked(locked) } catch (e: Throwable) {
-            Log.e(TAG, "setVoiceLocked failed: ${e.message}")
-        }
-    }
-
     fun setRxMuted(muted: Boolean) {
         if (!initialized) return
         try { nativeSetRxMuted(muted) } catch (e: Exception) {

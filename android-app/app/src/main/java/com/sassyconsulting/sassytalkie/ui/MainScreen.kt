@@ -199,13 +199,12 @@ fun MainScreen(
     // moment the count can change — see TrialGate.noteQualifyingSession above.
     var trialWarn by remember { mutableStateOf(false) }
     var trialLeft by remember { mutableIntStateOf(0) }
-    var voiceLocked by remember { mutableStateOf(SassyTalkNative.voiceLocked) }
+    val voiceLocked by SassyTalkNative.voiceLockedFlow.collectAsState()
     LaunchedEffect(trialPeerIds.isNotEmpty()) {
         withContext(Dispatchers.IO) {
             val warn = com.sassyconsulting.sassytalkie.license.TrialGate.shouldWarn(context)
             val left = com.sassyconsulting.sassytalkie.license.TrialGate.sessionsRemaining(context)
-            val locked = com.sassyconsulting.sassytalkie.license.TrialGate.voiceLocked(context)
-            withContext(Dispatchers.Main) { trialWarn = warn; trialLeft = left; voiceLocked = locked }
+            withContext(Dispatchers.Main) { trialWarn = warn; trialLeft = left }
         }
     }
 
@@ -763,6 +762,7 @@ fun MainScreen(
             val ptt = walkieService?.pttCoordinator
             val started = when {
                 ptt != null -> ptt.onPttPressed()
+                SassyTalkNative.voiceLocked -> false
                 SassyTalkNative.isConnected() -> {
                     SassyTalkNative.pttStart()
                     true
@@ -773,8 +773,12 @@ fun MainScreen(
                 isTransmitting = true
                 walkieService?.updateNotification("Transmitting on CH $currentChannel")
             } else {
-                pressRejectedMsg = walkieService?.pttCoordinator?.pttRejectReason?.value
-                    ?: "No route to peers \u2014 check connection"
+                pressRejectedMsg = if (SassyTalkNative.voiceLocked) {
+                    "Unlock to talk. SOS still works."
+                } else {
+                    walkieService?.pttCoordinator?.pttRejectReason?.value
+                        ?: "No route to peers \u2014 check connection"
+                }
             }
         }
         val stopTx = {
