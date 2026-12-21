@@ -9,7 +9,39 @@ All notable changes to SassyTalkie. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com); versions map to Android
 `versionName` (versionCode in parentheses).
 
-## [3.2.18] (94) - Unreleased
+## [3.2.19] (95) - Unreleased
+
+Full security and reliability workup (PR #64). Ledger: `.workup/LEDGER.md`.
+
+### Added
+- **SOS on every platform:** iOS and desktop now receive and show a peer's
+  SOS (banner, alert sound, time-sensitive notification on iOS). Android
+  raises an alarm-class notification per sender.
+- **Invite confirmation:** an invite link no longer silently replaces a
+  live channel; it asks first, and is refused while your own SOS is active.
+
+### Fixed
+- SOS coordinates and notes never go out unencrypted; SOS arms and retries
+  when the radio is still starting; SOS gets through relay rate limits and
+  wakes phones with a high-priority push.
+- SOS and clear frames are accepted across real-world clock skew (24 h back,
+  1 h ahead); only the device that raised an SOS can clear it.
+- Replayed old audio is refused on all platforms.
+- Native stability: a crashed audio thread no longer takes the app down
+  through a poisoned lock; a WiFi Direct drop keeps Bluetooth audio up.
+- Desktop: no plaintext or unauthenticated LAN audio; PTT release always
+  lands; TLS pins checked over the validated chain.
+- iOS: no longer stuck showing "Transmitting".
+- MDM enrollment token is enforced on join.
+- Diagnostics and logs no longer include room ids.
+
+### Changed
+- Privacy policy v3.0.0 and matching Play Data safety answers.
+
+### Not verified
+- On-device smoke on Android and iOS; relay deploy of the worker changes.
+
+## [3.2.18] (94) - Submitted to Play production
 
 ### Fixed
 - **Invite page Open button (relay, PR #48):** fixed in repo; reaches users
