@@ -55,6 +55,8 @@ fixed or decided.
 | 8 | Wave 2 independent review | 1 medium, 1 low; both fixed (5c37632) |
 | 9 | Wave 2 scenario walk (12 h shift, key rotation, outage, channel switch, 40-phone room, hibernation) | 2 medium fixed: heartbeats kept rooms busy so re-auth never ran; presence cap could drop SOS wakes (now 128) |
 | 10 | Verification of pass 9 against real client frame sizes | 1 high (enveloped heartbeats still kept rooms busy), 1 medium (control-frame rate exemption never applied); fixed by opcode hint |
+| 11 | Final check of liveness classification against every client's real frames | 1 low race fixed (10a6275); otherwise dry |
+| 12 | CI on head 10a6275 (Kotlin, Swift, Rust, worker, desktop) | dry: all green |
 
 Accepted residuals (documented, not fixed here): a malicious room member can
 impersonate another member's sender id because control envelopes use the
