@@ -13,10 +13,11 @@ fixed or decided.
 | | Findings | High |
 |---|---|---|
 | Raised by sweep | 370 | 38 |
-| Fixed on this branch or PR #26 | 48 | 33 |
+| Fixed on this branch or PR #26 | 63 | 33 |
+| Already fixed when re-checked (wave 2) | 2 | 0 |
 | Mitigated (panic=abort kept; the poisoned-lock abort path removed) | 1 | 1 |
 | Owner decision pending (product, protocol, key rotation, production) | 6 | 4 |
-| Open: medium and low, next waves | about 315 | 0 |
+| Open: medium and low, next waves | about 298 | 0 |
 
 ## Fixed (by area)
 
@@ -36,6 +37,8 @@ fixed or decided.
 | Native stability | Poisoned mutexes recovered; WiFi Direct drop keeps other paths; pending Java exceptions cleared; RX-thread local frames | 4ea2f45, a32e53d, 720ccaa |
 | Supply chain | Advisory and yanked-crate lock bumps; CSPRNG license secrets; pinned wrangler | 42fb2bd, a26e83a |
 | Relay push | Wake registrations kept on provider config errors | b16676d |
+| Native teardown (wave 2) | Shutdown and audio release always complete; failed spawn leaves no orphan thread; failed sends back off instead of disabling TX; session clear wipes room id and handshakes; room ids redacted in logs and stats | 1c135a2, 5c37632 |
+| Relay (wave 2) | Collision-free presence keys, 32-row cap; sockets re-authenticate after token expiry or key rotation without cutting a transmission or an SOS; health endpoint names nothing; UTF-8 frame sizes; rate-limited senders stay live | 11c7d9a, 5c37632 |
 | Store (site repo) | Paid buyers no longer stranded; app products never get an unusable website key | PR #26 |
 
 ## RESWEEP
@@ -49,6 +52,7 @@ fixed or decided.
 | 5 | Side effects of pass 4 plus spot-check of riskiest hunks | 1 medium regression fixed (22e15df) |
 | 6 | Scenario walk-through of the clear high-water mark | dry on correctness; 2 cosmetic fixed (3330cfd) |
 | 7 | CI on head 0f3de93 (Kotlin, Swift, Rust, worker, desktop builds and tests) | dry: all green, macOS universal build included (8fcae05) |
+| 8 | Wave 2 independent review | 1 medium, 1 low; both fixed (5c37632) |
 
 Accepted residuals (documented, not fixed here): a malicious room member can
 impersonate another member's sender id because control envelopes use the
