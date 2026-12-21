@@ -127,10 +127,11 @@ impl StateMachine {
     pub fn shutdown(&self) -> Result<(), String> {
         info!("StateMachine: shutting down");
         self.stop_audio_threads();
-        self.disconnect()?;
-        let audio = self.audio.lock_or_recover();
-        let _ = audio.release();
-        Ok(())
+        // Release audio even if disconnect fails, so the mic is not left held.
+        let mut errors = crate::audio::TeardownErrors::default();
+        errors.record("disconnect", self.disconnect());
+        errors.record("audio release", self.audio.lock_or_recover().release());
+        errors.finish()
     }
 
     // ── Audio Pipeline Threads ──
@@ -144,11 +145,12 @@ impl StateMachine {
         self.tx_running.store(true, Ordering::SeqCst);
         self.rx_running.store(true, Ordering::SeqCst);
 
-        // spawn_*_thread now returns io::Result. Thread-spawn failure
-        // (OOM, ulimit) shouldn't abort the entire process — log, leave
-        // the corresponding atomic in "running" state so a future
-        // start_pipeline() can try again, and let the upper layer cope
-        // with the degraded state.
+        // spawn_*_thread returns io::Result. Thread-spawn failure (OOM,
+        // ulimit) shouldn't abort the entire process. The pipeline is
+        // all-or-nothing: if either thread fails to spawn, the other is
+        // stopped and joined and both flags end up false, so a later
+        // start_audio_pipeline() starts cleanly instead of spawning a
+        // second RX thread next to an orphaned one.
         match audio_pipeline::spawn_tx_thread(
             Arc::clone(&self.tx_running),
             Arc::clone(&self.ptt_pressed),
@@ -165,6 +167,8 @@ impl StateMachine {
             Err(e) => {
                 warn!("StateMachine: failed to spawn TX thread: {}", e);
                 self.tx_running.store(false, Ordering::SeqCst);
+                self.rx_running.store(false, Ordering::SeqCst);
+                return;
             }
         }
 
@@ -184,7 +188,9 @@ impl StateMachine {
             }
             Err(e) => {
                 warn!("StateMachine: failed to spawn RX thread: {}", e);
-                self.rx_running.store(false, Ordering::SeqCst);
+                // Stops and joins the TX thread and clears both flags.
+                self.stop_audio_threads();
+                return;
             }
         }
 

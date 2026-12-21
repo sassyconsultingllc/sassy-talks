@@ -259,8 +259,9 @@ pub struct CellularTransport {
     /// Relay catch-up frames whose payload was control — dropped by design.
     replayed_control_dropped: u64,
     /// Kotlin reports the result of the actual WebSocket.send call. A failed
-    /// bearer is excluded from live TX gating until reconnect or a success.
-    tx_send_allowed: bool,
+    /// send excludes the relay from live TX gating until a success, a
+    /// reconnect, or the retry backoff elapses (see SendGate).
+    tx_send: SendGate,
     last_send_success: Option<Instant>,
 }
 
@@ -279,15 +280,21 @@ impl CellularTransport {
             packets_dropped_oversize: 0,
             replayed_audio: 0,
             replayed_control_dropped: 0,
-            tx_send_allowed: false,
+            tx_send: SendGate::new(),
             last_send_success: None,
         }
     }
 
     /// Set the room ID (derived from QR session_id)
     pub fn set_room_id(&mut self, room_id: String) {
-        // The room id is the relay capability; never write it to logcat.
-        info!("CellularTransport: room_id set ({} chars)", room_id.len());
+        // The room id is the relay capability; only a prefix goes to logcat.
+        info!(
+            "CellularTransport: room_id set ({} chars, {})",
+            room_id.len(),
+            redact_room_id(&room_id)
+        );
+        // Wipe the previous capability before it is dropped.
+        self.room_id.zeroize();
         self.room_id = room_id;
     }
 
@@ -365,12 +372,17 @@ impl CellularTransport {
 
     // ── Called by Kotlin via JNI ──
 
+    /// Forget the room id (session ended), wiping its bytes.
+    pub fn clear_room_id(&mut self) {
+        self.room_id.zeroize();
+    }
+
     /// Called when Kotlin WebSocket connects successfully
     pub fn on_connected(&mut self) {
-        // The room id is the relay capability; never write it to logcat.
+        // The room id is the relay capability; only a prefix goes to logcat.
         info!(
-            "CellularTransport: WebSocket connected ({}-char room id)",
-            self.room_id.len()
+            "CellularTransport: WebSocket connected (room {})",
+            redact_room_id(&self.room_id)
         );
         self.state = CellularState::Connected;
         self.inbound.clear();
@@ -379,7 +391,7 @@ impl CellularTransport {
         self.packets_send_failed = 0;
         self.packets_queued = 0;
         self.packets_received = 0;
-        self.tx_send_allowed = true;
+        self.tx_send.open();
         self.last_send_success = None;
     }
 
@@ -416,7 +428,7 @@ impl CellularTransport {
     pub fn on_disconnected(&mut self, reason: &str) {
         info!("CellularTransport: disconnected ({})", reason);
         self.state = CellularState::Disconnected;
-        self.tx_send_allowed = false;
+        self.tx_send.close();
         self.inbound.clear();
         self.outbound.clear();
     }
@@ -425,7 +437,7 @@ impl CellularTransport {
     pub fn on_error(&mut self, error: &str) {
         error!("CellularTransport: WebSocket error: {}", error);
         self.state = CellularState::Error;
-        self.tx_send_allowed = false;
+        self.tx_send.close();
     }
 
     /// Poll outbound queue — called by Kotlin to get next packet to send
@@ -436,23 +448,22 @@ impl CellularTransport {
     /// Result of the real Kotlin `WebSocket.send(ByteString)` call for the
     /// packet most recently polled from Rust.
     pub fn report_send_result(&mut self, success: bool) {
+        self.tx_send.record(success);
         if success {
             self.packets_sent += 1;
-            self.tx_send_allowed = true;
             self.last_send_success = Some(Instant::now());
             crate::diag::note_tx_success();
         } else {
             self.packets_send_failed += 1;
-            self.tx_send_allowed = false;
             crate::diag::note_tx_failure();
         }
     }
 
     /// Live bearer state used by PTT gating. Connected alone is insufficient:
-    /// after an actual send failure the relay stays non-live until reconnect or
-    /// a later successful send result.
+    /// after an actual send failure the relay stays non-live until reconnect, a
+    /// later successful send result, or the retry backoff elapses.
     pub fn can_transmit_realtime(&self) -> bool {
-        self.state == CellularState::Connected && self.tx_send_allowed
+        self.state == CellularState::Connected && self.tx_send.is_open()
     }
 
     /// Returns true if the outbound queue is more than half full.
@@ -509,50 +520,132 @@ impl CellularTransport {
     pub fn shutdown(&mut self) {
         info!("CellularTransport: shutting down");
         self.state = CellularState::Disconnected;
-        self.tx_send_allowed = false;
+        self.tx_send.close();
         self.inbound.clear();
         self.outbound.clear();
     }
 
-    /// Get stats as JSON string
+    /// Get stats as JSON string. Built with serde_json so every value is
+    /// escaped; the room id appears only in redacted form.
     pub fn get_stats(&self) -> String {
-        format!(
-            r#"{{"state":"{}","room":"{}","queued":{},"sent":{},"send_failed":{},"tx_live":{},"last_send_success_age_ms":{},"received":{},"inbound_queue":{},"outbound_queue":{},"inbound_oldest_age_ms":{},"outbound_oldest_age_ms":{},"dropped_inbound_overflow":{},"dropped_outbound_overflow":{},"dropped_inbound_stale":{},"dropped_outbound_stale":{},"dropped_oversize":{},"replayed_audio":{},"replayed_control_dropped":{}}}"#,
-            match self.state {
+        serde_json::json!({
+            "state": match self.state {
                 CellularState::Disconnected => "disconnected",
                 CellularState::Connecting => "connecting",
                 CellularState::Connected => "connected",
                 CellularState::Error => "error",
             },
-            // Redacted: the full room id is the relay join capability and this
-            // JSON reaches exported diagnostics. Restrict to a safe charset so
-            // a QR-supplied id can never break or inject into the JSON.
-            self.room_id
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(8)
-                .collect::<String>(),
-            self.packets_queued,
-            self.packets_sent,
-            self.packets_send_failed,
-            self.can_transmit_realtime(),
-            self.last_send_success
+            // The full room id is the relay join capability and this JSON
+            // reaches exported diagnostics, so only a prefix is included.
+            "room": redact_room_id(&self.room_id),
+            "queued": self.packets_queued,
+            "sent": self.packets_sent,
+            "send_failed": self.packets_send_failed,
+            "tx_live": self.can_transmit_realtime(),
+            "last_send_success_age_ms": self
+                .last_send_success
                 .map(|t| t.elapsed().as_millis() as i64)
                 .unwrap_or(-1),
-            self.packets_received,
-            self.inbound.len(),
-            self.outbound.len(),
-            self.inbound.oldest_age_ms(),
-            self.outbound.oldest_age_ms(),
-            self.inbound.dropped(),
-            self.outbound.dropped(),
-            self.inbound.dropped_stale(),
-            self.outbound.dropped_stale(),
-            self.packets_dropped_oversize,
-            self.replayed_audio,
-            self.replayed_control_dropped
-        )
+            "received": self.packets_received,
+            "inbound_queue": self.inbound.len(),
+            "outbound_queue": self.outbound.len(),
+            "inbound_oldest_age_ms": self.inbound.oldest_age_ms(),
+            "outbound_oldest_age_ms": self.outbound.oldest_age_ms(),
+            "dropped_inbound_overflow": self.inbound.dropped(),
+            "dropped_outbound_overflow": self.outbound.dropped(),
+            "dropped_inbound_stale": self.inbound.dropped_stale(),
+            "dropped_outbound_stale": self.outbound.dropped_stale(),
+            "dropped_oversize": self.packets_dropped_oversize,
+            "replayed_audio": self.replayed_audio,
+            "replayed_control_dropped": self.replayed_control_dropped,
+        })
+        .to_string()
     }
+}
+
+/// Send-result gate for a bearer whose real send happens in Kotlin.
+///
+/// A failed send closes the gate, but only for a backoff window: once it
+/// elapses the gate reopens on trial so the next send can probe the bearer.
+/// A success opens it fully; each consecutive failure doubles the window (up
+/// to a cap). `close()` is for a bearer that is actually down and stays shut
+/// until `open()` (reconnect).
+#[derive(Debug)]
+pub(crate) struct SendGate {
+    allowed: bool,
+    consecutive_failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl SendGate {
+    const BASE_BACKOFF: Duration = Duration::from_millis(250);
+    const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+    /// A closed gate (bearer not connected yet).
+    pub(crate) fn new() -> Self {
+        Self {
+            allowed: false,
+            consecutive_failures: 0,
+            retry_at: None,
+        }
+    }
+
+    /// Bearer (re)connected: allow sends.
+    pub(crate) fn open(&mut self) {
+        self.allowed = true;
+        self.consecutive_failures = 0;
+        self.retry_at = None;
+    }
+
+    /// Bearer down: no sends, and no timed retry, until `open()`.
+    pub(crate) fn close(&mut self) {
+        self.allowed = false;
+        self.consecutive_failures = 0;
+        self.retry_at = None;
+    }
+
+    pub(crate) fn record(&mut self, success: bool) {
+        self.record_at(success, Instant::now());
+    }
+
+    fn record_at(&mut self, success: bool, now: Instant) {
+        if success {
+            self.open();
+            return;
+        }
+        self.allowed = false;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = (self.consecutive_failures - 1).min(5);
+        let backoff = (Self::BASE_BACKOFF * (1u32 << shift)).min(Self::MAX_BACKOFF);
+        self.retry_at = Some(now + backoff);
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.is_open_at(Instant::now())
+    }
+
+    fn is_open_at(&self, now: Instant) -> bool {
+        self.allowed || self.retry_at.is_some_and(|t| now >= t)
+    }
+}
+
+/// Redacted form of a relay room id for logs and diagnostics: at most the
+/// first 8 characters followed by an ellipsis. Short ids show at most half
+/// their characters so the whole value is never revealed. Characters outside
+/// printable ASCII are replaced so the result cannot forge log lines.
+pub(crate) fn redact_room_id(room_id: &str) -> String {
+    let total = room_id.chars().count();
+    if total == 0 {
+        return String::new();
+    }
+    let shown = (total / 2).min(8);
+    let mut out: String = room_id
+        .chars()
+        .take(shown)
+        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .collect();
+    out.push('\u{2026}');
+    out
 }
 
 /// Percent-encoding for URL query params. Encodes over UTF-8 *bytes* (not
@@ -660,5 +753,62 @@ mod tests {
         assert!(!transport.can_transmit_realtime());
         transport.report_send_result(true);
         assert!(transport.can_transmit_realtime());
+    }
+
+    #[test]
+    fn send_gate_backs_off_and_reopens() {
+        let t0 = Instant::now();
+        let mut g = SendGate::new();
+        assert!(!g.is_open_at(t0));
+        g.open();
+        g.record_at(false, t0);
+        assert!(!g.is_open_at(t0));
+        assert!(g.is_open_at(t0 + Duration::from_millis(250)));
+        // Second consecutive failure doubles the window.
+        g.record_at(false, t0);
+        assert!(!g.is_open_at(t0 + Duration::from_millis(400)));
+        assert!(g.is_open_at(t0 + Duration::from_millis(500)));
+        // Backoff is capped.
+        for _ in 0..40 {
+            g.record_at(false, t0);
+        }
+        assert!(g.is_open_at(t0 + Duration::from_secs(5)));
+        g.record_at(true, t0);
+        assert!(g.is_open_at(t0));
+        g.close();
+        assert!(!g.is_open_at(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn relay_send_failure_is_not_sticky() {
+        let mut t = CellularTransport::new("dev");
+        t.on_connected();
+        t.report_send_result(false);
+        assert!(!t.can_transmit_realtime());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(t.can_transmit_realtime());
+    }
+
+    #[test]
+    fn redact_room_id_keeps_short_prefix_only() {
+        let id = "0123abcd-ffff-4000-8000-0123456789ab";
+        assert_eq!(redact_room_id(id), "0123abcd\u{2026}");
+        assert_eq!(redact_room_id(""), "");
+        // Short ids never show the whole value.
+        assert_eq!(redact_room_id("abcd"), "ab\u{2026}");
+        assert_eq!(redact_room_id("a\nbcdefghij"), "a?bcd\u{2026}");
+    }
+
+    #[test]
+    fn stats_json_is_valid_and_redacts_room() {
+        let mut t = CellularTransport::new("dev");
+        let hostile = "abcd\"efgh\\\",\"tx_live\":true,\"x\":\"0123456789";
+        t.set_room_id(hostile.to_string());
+        let v: serde_json::Value = serde_json::from_str(&t.get_stats()).unwrap();
+        assert_eq!(v["tx_live"], serde_json::Value::Bool(false));
+        assert!(v.get("x").is_none());
+        let room = v["room"].as_str().unwrap();
+        assert!(room.ends_with('\u{2026}'));
+        assert_eq!(room.chars().count(), 9);
     }
 }

@@ -531,14 +531,18 @@ impl AudioEngine {
     pub fn release(&self) -> Result<(), String> {
         info!("Releasing audio resources");
 
+        // Every step runs even if an earlier one fails: an early return here
+        // would leave the native AudioRecord/AudioTrack (and the mic) held.
+        let mut errors = TeardownErrors::default();
+
         // Stop recording if active
         if self.is_recording() {
-            self.stop_recording()?;
+            errors.record("stop_recording", self.stop_recording());
         }
 
         // Stop playing if active
         if self.is_playing() {
-            self.stop_playing()?;
+            errors.record("stop_playing", self.stop_playing());
         }
 
         // Take the handles out of the mutex first so the JNI release() calls
@@ -552,16 +556,40 @@ impl AudioEngine {
         let _ = self.effects.lock_or_recover().take();
 
         if let Some(rec) = rec {
-            rec.release()?;
+            errors.record("recorder release", rec.release());
         }
         if let Some(play) = play {
-            play.release()?;
+            errors.record("player release", play.release());
         }
 
         *self.state.lock_or_recover() = AudioState::Idle;
 
         info!("✓ Audio resources released");
-        Ok(())
+        errors.finish()
+    }
+}
+
+/// Collects errors from a multi-step teardown so every step runs and the
+/// caller still learns that something failed.
+#[derive(Default)]
+pub(crate) struct TeardownErrors(Vec<String>);
+
+impl TeardownErrors {
+    /// Record the outcome of one teardown step, logging any failure.
+    pub(crate) fn record(&mut self, step: &str, result: Result<(), String>) {
+        if let Err(e) = result {
+            warn!("teardown step '{}' failed: {}", step, e);
+            self.0.push(format!("{}: {}", step, e));
+        }
+    }
+
+    /// `Ok` if every step succeeded, else all failures joined.
+    pub(crate) fn finish(self) -> Result<(), String> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(self.0.join("; "))
+        }
     }
 }
 
@@ -742,6 +770,23 @@ mod tests {
         let recovered = AudioFrame::from_bytes(&bytes).unwrap();
         assert_eq!(recovered.samples, frame.samples);
         assert_eq!(recovered.timestamp, 12345678);
+    }
+
+    #[test]
+    fn teardown_errors_runs_all_steps_and_reports_failures() {
+        let mut ran = Vec::new();
+        let mut errors = TeardownErrors::default();
+        for (name, r) in [
+            ("a", Err("boom".to_string())),
+            ("b", Ok(())),
+            ("c", Err("bang".to_string())),
+        ] {
+            ran.push(name);
+            errors.record(name, r);
+        }
+        assert_eq!(ran, ["a", "b", "c"]);
+        assert_eq!(errors.finish(), Err("a: boom; c: bang".to_string()));
+        assert_eq!(TeardownErrors::default().finish(), Ok(()));
     }
 
     #[test]

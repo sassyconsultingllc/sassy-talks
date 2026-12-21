@@ -14,7 +14,7 @@
 /// other. `active` is the preferred UI/PTT slot, not an XOR send gate.
 use log::{error, info, warn};
 
-use crate::cellular_transport::{CellularState, CellularTransport, PacketQueue};
+use crate::cellular_transport::{CellularState, CellularTransport, PacketQueue, SendGate};
 use crate::crypto::CryptoSession;
 use crate::wifi_direct::{GroupRole, WifiDirectManager, WifiDirectPeer, WifiDirectState};
 use crate::wifi_transport::{WifiPeer, WifiState, WifiTransport};
@@ -56,7 +56,8 @@ pub struct TransportManager {
     /// Used to re-promote Bluetooth when IP paths die without a fresh
     /// `on_bluetooth_connected` callback.
     bluetooth_connected: bool,
-    bluetooth_tx_allowed: bool,
+    /// Closed by a failed RFCOMM write; reopens after a backoff or a success.
+    bluetooth_tx: SendGate,
     bluetooth_outbound: PacketQueue,
     device_name: String,
 }
@@ -77,7 +78,7 @@ impl TransportManager {
             pending_rx: None,
             preferred: ActiveTransport::None,
             bluetooth_connected: false,
-            bluetooth_tx_allowed: false,
+            bluetooth_tx: SendGate::new(),
             bluetooth_outbound: PacketQueue::new(32, Duration::from_millis(500)),
             device_name: device_name.to_string(),
         })
@@ -321,7 +322,7 @@ impl TransportManager {
             }
         }
 
-        if self.bluetooth_connected && self.bluetooth_tx_allowed {
+        if self.bluetooth_connected && self.bluetooth_tx.is_open() {
             self.bluetooth_outbound.push(payload.clone());
             sent_any = true;
         }
@@ -515,7 +516,7 @@ impl TransportManager {
 
     /// True while any plane can carry audio (IP or Bluetooth RFCOMM).
     pub fn has_live_audio_path(&self) -> bool {
-        self.has_live_ip_transport() || (self.bluetooth_connected && self.bluetooth_tx_allowed)
+        self.has_live_ip_transport() || (self.bluetooth_connected && self.bluetooth_tx.is_open())
     }
 
     /// Called by Kotlin when WebSocket receives a binary message
@@ -552,7 +553,7 @@ impl TransportManager {
     /// live IP path so mixed-protocol peers still hear us.
     pub fn on_bluetooth_connected(&mut self) {
         self.bluetooth_connected = true;
-        self.bluetooth_tx_allowed = true;
+        self.bluetooth_tx.open();
         if self.preferred == ActiveTransport::None {
             self.preferred = ActiveTransport::Bluetooth;
             info!("TransportManager: Bluetooth RFCOMM connected — now the active path (no IP transport up)");
@@ -565,7 +566,7 @@ impl TransportManager {
     pub fn on_bluetooth_disconnected(&mut self) {
         info!("TransportManager: Bluetooth disconnected");
         self.bluetooth_connected = false;
-        self.bluetooth_tx_allowed = false;
+        self.bluetooth_tx.close();
         self.bluetooth_outbound.clear();
         if self.preferred == ActiveTransport::Bluetooth {
             info!("TransportManager: Bluetooth down — retaining sticky preference");
@@ -578,7 +579,9 @@ impl TransportManager {
     }
 
     pub fn report_bluetooth_send_result(&mut self, success: bool) {
-        self.bluetooth_tx_allowed = success;
+        // A single failure no longer disables BT TX until reconnect: the gate
+        // reopens on trial after a backoff so the next write can probe it.
+        self.bluetooth_tx.record(success);
         if success {
             crate::diag::note_tx_success();
         } else {
@@ -607,14 +610,14 @@ impl TransportManager {
             self.preferred
         } else if self.preferred == ActiveTransport::Bluetooth
             && self.bluetooth_connected
-            && self.bluetooth_tx_allowed
+            && self.bluetooth_tx.is_open()
         {
             ActiveTransport::Bluetooth
         } else if self.cellular.can_transmit_realtime() {
             ActiveTransport::Cellular
         } else if self.wifi.get_state() == WifiState::Active {
             ActiveTransport::Wifi
-        } else if self.bluetooth_connected && self.bluetooth_tx_allowed {
+        } else if self.bluetooth_connected && self.bluetooth_tx.is_open() {
             ActiveTransport::Bluetooth
         } else {
             ActiveTransport::None
@@ -637,6 +640,9 @@ impl TransportManager {
     pub fn clear_session_keys(&mut self) {
         self.crypto = None;
         self.pending_rx = None;
+        // The relay room id is derived from the session and is itself a join
+        // capability, so it goes with the keys.
+        self.cellular.clear_room_id();
         info!("TransportManager: session keys cleared");
     }
 
@@ -652,7 +658,7 @@ impl TransportManager {
         // matching frame, re-enabling TX on a session the user closed.
         self.pending_rx = None;
         self.bluetooth_connected = false;
-        self.bluetooth_tx_allowed = false;
+        self.bluetooth_tx.close();
         self.bluetooth_outbound.clear();
         self.preferred = ActiveTransport::None;
 
@@ -680,7 +686,7 @@ mod tests {
         let mut tm = TransportManager::new("test").unwrap();
         // Simulate cellular as active primary with BT connected in parallel.
         tm.bluetooth_connected = true;
-        tm.bluetooth_tx_allowed = true;
+        tm.bluetooth_tx.open();
         tm.preferred = ActiveTransport::Cellular;
         // cellular state starts Disconnected; mark active Cellular then disconnect
         // via the public path which clears cellular and re-promotes.
@@ -757,5 +763,30 @@ mod tests {
         tm.preferred = ActiveTransport::WifiDirect;
         tm.on_wifi_direct_disconnected();
         assert_eq!(tm.active_transport(), ActiveTransport::Cellular);
+    }
+
+    #[test]
+    fn bluetooth_send_failure_recovers_after_backoff() {
+        let mut tm = TransportManager::new("test").unwrap();
+        tm.on_bluetooth_connected();
+        tm.report_bluetooth_send_result(false);
+        assert!(!tm.has_live_audio_path(), "closed right after a failure");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(tm.has_live_audio_path(), "reopens on trial after backoff");
+        tm.report_bluetooth_send_result(true);
+        assert!(tm.has_live_audio_path());
+        tm.on_bluetooth_disconnected();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!tm.has_live_audio_path(), "disconnect is not retried");
+    }
+
+    #[test]
+    fn clear_session_keys_drops_relay_room() {
+        let mut tm = TransportManager::new("test").unwrap();
+        tm.set_cellular_room("0123abcd-ffff-4000-8000-0123456789ab".to_string());
+        assert!(tm.get_cellular_ws_url().contains("0123abcd-ffff"));
+        tm.clear_session_keys();
+        assert!(!tm.get_cellular_ws_url().contains("0123abcd"));
+        assert!(tm.crypto.is_none() && tm.pending_rx.is_none());
     }
 }

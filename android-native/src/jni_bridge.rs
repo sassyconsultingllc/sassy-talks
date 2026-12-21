@@ -608,6 +608,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use crate::audio_pipeline;
+use crate::lock_order::LockRecover;
 use crate::session::SessionManager;
 use crate::state::StateMachine;
 use crate::users::UserRegistry;
@@ -1826,8 +1827,9 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         if let Some(ref sm) = guard.state_machine {
             sm.set_cellular_room(sid.clone());
             info!(
-                "JNI: Cellular room synced to generated session_id ({} chars)",
-                sid.len()
+                "JNI: Cellular room synced to generated session_id ({} chars, {})",
+                sid.len(),
+                crate::cellular_transport::redact_room_id(&sid)
             );
         }
     }
@@ -1900,10 +1902,11 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
             if !imported_sid.is_empty() {
                 if let Some(ref sm) = guard.state_machine {
                     sm.set_cellular_room(imported_sid.clone());
-                    // The room id is the relay join capability: never log it.
+                    // The room id is the relay join capability: log a prefix only.
                     info!(
-                        "JNI: Cellular room synced to imported session_id ({} chars)",
-                        imported_sid.len()
+                        "JNI: Cellular room synced to imported session_id ({} chars, {})",
+                        imported_sid.len(),
+                        crate::cellular_transport::redact_room_id(&imported_sid)
                     );
                 }
             }
@@ -2243,14 +2246,22 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
 
     guard.session_manager.clear_session();
-    // Ending a session must also drop the live transport keys. Without this
-    // the Wi-Fi path kept encrypting and sending with the ended session's key
-    // and PTT still passed its gate until the process exited.
+    // Ending a session must also drop the live transport keys (and the relay
+    // room id), even if the transport lock was poisoned. Without this the
+    // Wi-Fi path kept encrypting and sending with the ended session's key and
+    // PTT still passed its gate until the process exited.
     if let Some(sm) = guard.state_machine.as_ref() {
-        if let Ok(mut tm) = sm.get_transport().lock() {
-            tm.clear_session_keys();
-        }
+        sm.get_transport().lock_or_recover().clear_session_keys();
     }
+    // Staged handshake material from the ended session. These types zeroize
+    // their secrets on drop.
+    guard.pending_key_exchange = None;
+    guard.pending_hybrid_initiator = None;
+    guard.pending_hybrid_initiator_session = None;
+    guard.pending_hybrid_responder = None;
+    // The sealed-sender context holds a copy of the session key; it is
+    // zeroized on clear.
+    crate::cellular_transport::clear_sealed_context();
 }
 
 /// JNI: Get per-channel info as JSON array
@@ -3306,7 +3317,11 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         Ok(s) => s.into(),
         Err(_) => return,
     };
-    info!("JNI: Cellular room set ({} chars)", room.len());
+    info!(
+        "JNI: Cellular room set ({} chars, {})",
+        room.len(),
+        crate::cellular_transport::redact_room_id(&room)
+    );
 
     let state = get_jni_state();
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
