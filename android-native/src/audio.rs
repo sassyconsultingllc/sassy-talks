@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-YIHO6JFHYYQB
+use crate::lock_order::LockRecover;
 use log::{info, warn};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 /// Audio Module - Voice Capture and Playback via JNI
@@ -11,6 +12,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::audio_effects::AppliedEffects;
+
+/// Voice is locked while the app has no license or trial: received voice is
+/// not played and the microphone cannot be keyed. Emergency (SOS) control
+/// frames travel separately and are unaffected. Process-wide so it holds
+/// across audio-engine re-creation.
+static VOICE_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Set by the app from its license state.
+pub fn set_voice_locked(locked: bool) {
+    VOICE_LOCKED.store(locked, Ordering::SeqCst);
+}
+
+/// True while voice is locked (see [`set_voice_locked`]).
+pub fn voice_locked() -> bool {
+    VOICE_LOCKED.load(Ordering::SeqCst)
+}
 use crate::jni_bridge::{AndroidAudioRecord, AndroidAudioTrack};
 
 /// Audio configuration constants
@@ -205,7 +222,7 @@ impl AudioEngine {
         ) {
             Ok(size) if size > 0 => size,
             Ok(bad) => {
-                *self.state.lock().unwrap() = AudioState::Error;
+                *self.state.lock_or_recover() = AudioState::Error;
                 return Err(format!(
                     "AudioRecord.getMinBufferSize returned non-positive value {} \
                      (sample_rate={}, channel={}, format={}) — unsupported config",
@@ -213,13 +230,13 @@ impl AudioEngine {
                 ));
             }
             Err(e) => {
-                *self.state.lock().unwrap() = AudioState::Error;
+                *self.state.lock_or_recover() = AudioState::Error;
                 return Err(e);
             }
         };
 
         let alloc_size = buffer_size.checked_mul(multiplier).ok_or_else(|| {
-            *self.state.lock().unwrap() = AudioState::Error;
+            *self.state.lock_or_recover() = AudioState::Error;
             format!(
                 "Recorder buffer size {} would overflow i32 when scaled by {}",
                 buffer_size, multiplier
@@ -257,7 +274,7 @@ impl AudioEngine {
         let recorder = match recorder_opt {
             Some(r) => r,
             None => {
-                *self.state.lock().unwrap() = AudioState::Error;
+                *self.state.lock_or_recover() = AudioState::Error;
                 return Err(format!(
                     "All AudioRecord sources rejected — last error: {}",
                     last_err
@@ -274,10 +291,10 @@ impl AudioEngine {
         );
         if session_id > 0 {
             let applied = crate::audio_effects::apply(session_id, &quirks.effects);
-            *self.effects.lock().unwrap() = Some(applied);
+            *self.effects.lock_or_recover() = Some(applied);
         }
 
-        *self.recorder.lock().unwrap() = Some(Arc::new(recorder));
+        *self.recorder.lock_or_recover() = Some(Arc::new(recorder));
         info!("✓ Audio recorder initialized");
 
         Ok(())
@@ -298,7 +315,7 @@ impl AudioEngine {
         ) {
             Ok(size) if size > 0 => size,
             Ok(bad) => {
-                *self.state.lock().unwrap() = AudioState::Error;
+                *self.state.lock_or_recover() = AudioState::Error;
                 return Err(format!(
                     "AudioTrack.getMinBufferSize returned non-positive value {} \
                      (sample_rate={}, channel={}, format={}) — unsupported config",
@@ -306,7 +323,7 @@ impl AudioEngine {
                 ));
             }
             Err(e) => {
-                *self.state.lock().unwrap() = AudioState::Error;
+                *self.state.lock_or_recover() = AudioState::Error;
                 return Err(e);
             }
         };
@@ -314,7 +331,7 @@ impl AudioEngine {
         let quirks = crate::device_quirks::current();
         let multiplier = quirks.player_buffer_multiplier.max(PLAYER_BUFFER_FALLBACK);
         let alloc_size = buffer_size.checked_mul(multiplier).ok_or_else(|| {
-            *self.state.lock().unwrap() = AudioState::Error;
+            *self.state.lock_or_recover() = AudioState::Error;
             format!(
                 "Player buffer size {} would overflow i32 when scaled by {}",
                 buffer_size, multiplier
@@ -335,13 +352,13 @@ impl AudioEngine {
         ) {
             Ok(p) => p,
             Err(e) => {
-                *self.state.lock().unwrap() = AudioState::Error;
+                *self.state.lock_or_recover() = AudioState::Error;
                 return Err(e);
             }
         };
 
         player.pin_rx_output();
-        *self.player.lock().unwrap() = Some(Arc::new(player));
+        *self.player.lock_or_recover() = Some(Arc::new(player));
         info!("✓ Audio player initialized");
 
         Ok(())
@@ -352,20 +369,20 @@ impl AudioEngine {
         info!("Starting audio recording");
 
         // Ensure recorder is initialized
-        if self.recorder.lock().unwrap().is_none() {
+        if self.recorder.lock_or_recover().is_none() {
             self.init_recorder()?;
         }
 
         // Clone the Arc out of the lock so the (potentially blocking) JNI call
         // does not serialize against read_audio() / stop_recording().
-        let rec = match self.recorder.lock().unwrap().as_ref() {
+        let rec = match self.recorder.lock_or_recover().as_ref() {
             Some(r) => Arc::clone(r),
             None => return Err("Recorder not initialized".to_string()),
         };
 
         rec.start_recording()?;
         self.recording.store(true, Ordering::Relaxed);
-        *self.state.lock().unwrap() = AudioState::Recording;
+        *self.state.lock_or_recover() = AudioState::Recording;
         info!("✓ Recording started");
         Ok(())
     }
@@ -376,11 +393,11 @@ impl AudioEngine {
 
         self.recording.store(false, Ordering::Relaxed);
 
-        let rec = self.recorder.lock().unwrap().as_ref().map(Arc::clone);
+        let rec = self.recorder.lock_or_recover().as_ref().map(Arc::clone);
         match rec {
             Some(rec) => {
                 rec.stop()?;
-                *self.state.lock().unwrap() = AudioState::Idle;
+                *self.state.lock_or_recover() = AudioState::Idle;
                 info!("✓ Recording stopped");
                 Ok(())
             }
@@ -394,14 +411,14 @@ impl AudioEngine {
     /// Recorder handle for callers that block in `read()`; they must not
     /// hold the engine mutex across that call.
     pub fn recorder_handle(&self) -> Option<Arc<AndroidAudioRecord>> {
-        self.recorder.lock().unwrap().as_ref().map(Arc::clone)
+        self.recorder.lock_or_recover().as_ref().map(Arc::clone)
     }
 
     /// Read recorded audio data
     pub fn read_audio(&self, buffer: &mut [i16]) -> Result<usize, String> {
         // Clone-out-then-call: read() blocks waiting for samples; holding the
         // mutex across that call would block stop_recording() indefinitely.
-        let rec = match self.recorder.lock().unwrap().as_ref() {
+        let rec = match self.recorder.lock_or_recover().as_ref() {
             Some(r) => Arc::clone(r),
             None => return Err("Recorder not initialized".to_string()),
         };
@@ -415,11 +432,11 @@ impl AudioEngine {
         info!("Starting audio playback");
 
         // Ensure player is initialized
-        if self.player.lock().unwrap().is_none() {
+        if self.player.lock_or_recover().is_none() {
             self.init_player()?;
         }
 
-        let play = match self.player.lock().unwrap().as_ref() {
+        let play = match self.player.lock_or_recover().as_ref() {
             Some(p) => Arc::clone(p),
             None => return Err("Player not initialized".to_string()),
         };
@@ -432,7 +449,7 @@ impl AudioEngine {
 
         play.play()?;
         self.playing.store(true, Ordering::Relaxed);
-        *self.state.lock().unwrap() = AudioState::Playing;
+        *self.state.lock_or_recover() = AudioState::Playing;
 
         info!("✓ Playback started");
         Ok(())
@@ -444,11 +461,11 @@ impl AudioEngine {
 
         self.playing.store(false, Ordering::Relaxed);
 
-        let play = self.player.lock().unwrap().as_ref().map(Arc::clone);
+        let play = self.player.lock_or_recover().as_ref().map(Arc::clone);
         match play {
             Some(play) => {
                 play.stop()?;
-                *self.state.lock().unwrap() = AudioState::Idle;
+                *self.state.lock_or_recover() = AudioState::Idle;
                 // Restore the system audio mode + speakerphone state we
                 // saved when we engaged. Safe to call even if we didn't
                 // engage; it's a no-op when inactive.
@@ -477,12 +494,13 @@ impl AudioEngine {
         // Report it as consumed so the RX/decoder pipeline advances normally, and
         // skip the write-seq/last-write bookkeeping so muted frames aren't counted
         // as RX activity (no false "RX intrusion" while we hold the channel).
-        if self.rx_muted.load(Ordering::Relaxed) {
+        // Locked voice is dropped the same way.
+        if self.rx_muted.load(Ordering::Relaxed) || voice_locked() {
             return Ok(buffer.len());
         }
         // One writer at a time — RX thread + BT JNI must not interleave.
-        let _write_guard = self.track_write_mutex.lock().unwrap();
-        let play = match self.player.lock().unwrap().as_ref() {
+        let _write_guard = self.track_write_mutex.lock_or_recover();
+        let play = match self.player.lock_or_recover().as_ref() {
             Some(p) => Arc::clone(p),
             None => return Err("Player not initialized".to_string()),
         };
@@ -523,44 +541,72 @@ impl AudioEngine {
 
     /// Get current audio state
     pub fn get_state(&self) -> AudioState {
-        *self.state.lock().unwrap()
+        *self.state.lock_or_recover()
     }
 
     /// Release audio resources
     pub fn release(&self) -> Result<(), String> {
         info!("Releasing audio resources");
 
+        // Every step runs even if an earlier one fails: an early return here
+        // would leave the native AudioRecord/AudioTrack (and the mic) held.
+        let mut errors = TeardownErrors::default();
+
         // Stop recording if active
         if self.is_recording() {
-            self.stop_recording()?;
+            errors.record("stop_recording", self.stop_recording());
         }
 
         // Stop playing if active
         if self.is_playing() {
-            self.stop_playing()?;
+            errors.record("stop_playing", self.stop_playing());
         }
 
         // Take the handles out of the mutex first so the JNI release() calls
         // run without the lock held — same deadlock concern as the start/stop
         // path above.
-        let rec = self.recorder.lock().unwrap().take();
-        let play = self.player.lock().unwrap().take();
+        let rec = self.recorder.lock_or_recover().take();
+        let play = self.player.lock_or_recover().take();
         // Drop the AppliedEffects so AEC/NS/AGC are torn down before the
         // recorder they're attached to is released — otherwise some HALs
         // log warnings about effect handles outliving their parent.
-        let _ = self.effects.lock().unwrap().take();
+        let _ = self.effects.lock_or_recover().take();
 
         if let Some(rec) = rec {
-            rec.release()?;
+            errors.record("recorder release", rec.release());
         }
         if let Some(play) = play {
-            play.release()?;
+            errors.record("player release", play.release());
         }
 
-        *self.state.lock().unwrap() = AudioState::Idle;
+        *self.state.lock_or_recover() = AudioState::Idle;
 
         info!("✓ Audio resources released");
-        Ok(())
+        errors.finish()
+    }
+}
+
+/// Collects errors from a multi-step teardown so every step runs and the
+/// caller still learns that something failed.
+#[derive(Default)]
+pub(crate) struct TeardownErrors(Vec<String>);
+
+impl TeardownErrors {
+    /// Record the outcome of one teardown step, logging any failure.
+    pub(crate) fn record(&mut self, step: &str, result: Result<(), String>) {
+        if let Err(e) = result {
+            warn!("teardown step '{}' failed: {}", step, e);
+            self.0.push(format!("{}: {}", step, e));
+        }
+    }
+
+    /// `Ok` if every step succeeded, else all failures joined.
+    pub(crate) fn finish(self) -> Result<(), String> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(self.0.join("; "))
+        }
     }
 }
 
@@ -741,6 +787,31 @@ mod tests {
         let recovered = AudioFrame::from_bytes(&bytes).unwrap();
         assert_eq!(recovered.samples, frame.samples);
         assert_eq!(recovered.timestamp, 12345678);
+    }
+
+    #[test]
+    fn voice_lock_toggles() {
+        set_voice_locked(true);
+        assert!(voice_locked());
+        set_voice_locked(false);
+        assert!(!voice_locked());
+    }
+
+    #[test]
+    fn teardown_errors_runs_all_steps_and_reports_failures() {
+        let mut ran = Vec::new();
+        let mut errors = TeardownErrors::default();
+        for (name, r) in [
+            ("a", Err("boom".to_string())),
+            ("b", Ok(())),
+            ("c", Err("bang".to_string())),
+        ] {
+            ran.push(name);
+            errors.record(name, r);
+        }
+        assert_eq!(ran, ["a", "b", "c"]);
+        assert_eq!(errors.finish(), Err("a: boom; c: bang".to_string()));
+        assert_eq!(TeardownErrors::default().finish(), Ok(()));
     }
 
     #[test]

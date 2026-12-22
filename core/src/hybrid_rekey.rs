@@ -234,8 +234,18 @@ mod tests {
         let token = token_for(&[7]);
         let staged_at = 1_700_000_000_000u64;
         let late = staged_at + STAGED_TTL_MS + 1;
-        assert!(!confirm_acceptable(Some(&token), Some(&token), late, staged_at));
-        assert!(!confirm_acceptable(Some(&token), Some(&token), staged_at.saturating_sub(1), staged_at));
+        assert!(!confirm_acceptable(
+            Some(&token),
+            Some(&token),
+            late,
+            staged_at
+        ));
+        assert!(!confirm_acceptable(
+            Some(&token),
+            Some(&token),
+            staged_at.saturating_sub(1),
+            staged_at
+        ));
     }
 
     #[test]

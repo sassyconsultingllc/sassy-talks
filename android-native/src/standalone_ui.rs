@@ -5,14 +5,15 @@
 // This module is only compiled with `--features standalone-ui`.
 // The production app uses Kotlin/Compose + JNI (jni_bridge.rs).
 
+use crate::lock_order::LockRecover;
 use eframe::egui;
+use log::{error, info};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use log::{error, info};
 
-use crate::state::{StateMachine, AppState};
-use crate::transport::ActiveTransport;
 use crate::permissions::PermissionManager;
+use crate::state::{AppState, StateMachine};
+use crate::transport::ActiveTransport;
 use crate::VERSION;
 
 // Colors
@@ -48,10 +49,8 @@ impl Default for SassyTalkApp {
         let ptt_pressed = Arc::new(AtomicBool::new(false));
         let current_channel = Arc::new(AtomicU8::new(1));
 
-        let state_machine = StateMachine::new(
-            Arc::clone(&ptt_pressed),
-            Arc::clone(&current_channel),
-        );
+        let state_machine =
+            StateMachine::new(Arc::clone(&ptt_pressed), Arc::clone(&current_channel));
 
         Self {
             ptt_pressed,
@@ -70,17 +69,19 @@ impl SassyTalkApp {
     fn initialize(&mut self) {
         info!("Initializing SassyTalkie");
 
-        let has_permissions = self.permission_manager.lock().unwrap()
+        let has_permissions = self
+            .permission_manager
+            .lock_or_recover()
             .check_permissions();
 
         if !has_permissions {
             self.current_screen = Screen::Permissions;
-            *self.status_message.lock().unwrap() = "Permissions required".to_string();
+            *self.status_message.lock_or_recover() = "Permissions required".to_string();
             return;
         }
 
         let init_result = {
-            if let Some(sm) = self.state_machine.lock().unwrap().as_ref() {
+            if let Some(sm) = self.state_machine.lock_or_recover().as_ref() {
                 sm.initialize()
             } else {
                 Err("State machine not available".to_string())
@@ -90,12 +91,12 @@ impl SassyTalkApp {
         match init_result {
             Ok(_) => {
                 info!("App initialized");
-                *self.status_message.lock().unwrap() = "Ready".to_string();
+                *self.status_message.lock_or_recover() = "Ready".to_string();
                 self.current_screen = Screen::Connect;
             }
             Err(e) => {
                 error!("Failed to initialize: {}", e);
-                *self.last_error.lock().unwrap() = Some(e);
+                *self.last_error.lock_or_recover() = Some(e);
                 self.show_error = true;
             }
         }
@@ -104,14 +105,16 @@ impl SassyTalkApp {
     fn request_permissions(&mut self) {
         info!("Requesting permissions");
 
-        let missing = self.permission_manager.lock().unwrap()
+        let missing = self
+            .permission_manager
+            .lock_or_recover()
             .request_permissions();
 
         if missing.is_empty() {
             self.current_screen = Screen::Connect;
             self.initialize();
         } else {
-            *self.status_message.lock().unwrap() =
+            *self.status_message.lock_or_recover() =
                 format!("Please grant {} permissions", missing.len());
         }
     }
@@ -119,20 +122,20 @@ impl SassyTalkApp {
     fn connect_wifi_multicast(&mut self) {
         info!("Connecting via WiFi multicast");
 
-        *self.status_message.lock().unwrap() = "Joining WiFi...".to_string();
+        *self.status_message.lock_or_recover() = "Joining WiFi...".to_string();
 
-        if let Some(sm) = self.state_machine.lock().unwrap().as_ref() {
+        if let Some(sm) = self.state_machine.lock_or_recover().as_ref() {
             match sm.connect_wifi_multicast() {
                 Ok(_) => {
                     info!("WiFi multicast connected");
-                    *self.status_message.lock().unwrap() = "Connected (WiFi)".to_string();
+                    *self.status_message.lock_or_recover() = "Connected (WiFi)".to_string();
                     self.current_screen = Screen::Main;
                 }
                 Err(e) => {
                     error!("WiFi multicast failed: {}", e);
-                    *self.last_error.lock().unwrap() = Some(format!("WiFi failed: {}", e));
+                    *self.last_error.lock_or_recover() = Some(format!("WiFi failed: {}", e));
                     self.show_error = true;
-                    *self.status_message.lock().unwrap() = "WiFi failed".to_string();
+                    *self.status_message.lock_or_recover() = "WiFi failed".to_string();
                 }
             }
         }
@@ -141,15 +144,15 @@ impl SassyTalkApp {
     fn disconnect(&mut self) {
         info!("Disconnecting");
 
-        if let Some(sm) = self.state_machine.lock().unwrap().as_ref() {
+        if let Some(sm) = self.state_machine.lock_or_recover().as_ref() {
             match sm.disconnect() {
                 Ok(_) => {
-                    *self.status_message.lock().unwrap() = "Disconnected".to_string();
+                    *self.status_message.lock_or_recover() = "Disconnected".to_string();
                     self.current_screen = Screen::Connect;
                 }
                 Err(e) => {
                     error!("Disconnect failed: {}", e);
-                    *self.last_error.lock().unwrap() = Some(e);
+                    *self.last_error.lock_or_recover() = Some(e);
                     self.show_error = true;
                 }
             }
@@ -157,7 +160,7 @@ impl SassyTalkApp {
     }
 
     fn handle_ptt_press(&self) {
-        if let Some(sm) = self.state_machine.lock().unwrap().as_ref() {
+        if let Some(sm) = self.state_machine.lock_or_recover().as_ref() {
             if let Err(e) = sm.on_ptt_press() {
                 error!("PTT press failed: {}", e);
             }
@@ -165,7 +168,7 @@ impl SassyTalkApp {
     }
 
     fn handle_ptt_release(&self) {
-        if let Some(sm) = self.state_machine.lock().unwrap().as_ref() {
+        if let Some(sm) = self.state_machine.lock_or_recover().as_ref() {
             if let Err(e) = sm.on_ptt_release() {
                 error!("PTT release failed: {}", e);
             }
@@ -173,7 +176,8 @@ impl SassyTalkApp {
     }
 
     fn get_app_state(&self) -> AppState {
-        self.state_machine.lock().unwrap()
+        self.state_machine
+            .lock_or_recover()
             .as_ref()
             .map(|sm| sm.get_state())
             .unwrap_or(AppState::Initializing)
@@ -193,7 +197,7 @@ impl SassyTalkApp {
             AppState::Error => "Error",
         };
 
-        *self.status_message.lock().unwrap() = status.to_string();
+        *self.status_message.lock_or_recover() = status.to_string();
     }
 }
 
@@ -228,8 +232,11 @@ impl SassyTalkApp {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(60.0);
-                    ui.label(egui::RichText::new("Permissions Required")
-                        .color(ORANGE).size(28.0));
+                    ui.label(
+                        egui::RichText::new("Permissions Required")
+                            .color(ORANGE)
+                            .size(28.0),
+                    );
                     ui.add_space(30.0);
 
                     egui::Frame::none()
@@ -237,31 +244,51 @@ impl SassyTalkApp {
                         .rounding(12.0)
                         .inner_margin(20.0)
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Sassy-Talk needs the following permissions:")
-                                .color(TEXT_GRAY).size(14.0));
+                            ui.label(
+                                egui::RichText::new("Sassy-Talk needs the following permissions:")
+                                    .color(TEXT_GRAY)
+                                    .size(14.0),
+                            );
                             ui.add_space(15.0);
-                            ui.label(egui::RichText::new("Microphone")
-                                .color(CYAN).size(16.0));
-                            ui.label(egui::RichText::new("Record your voice for transmission")
-                                .color(TEXT_GRAY).size(12.0));
+                            ui.label(egui::RichText::new("Microphone").color(CYAN).size(16.0));
+                            ui.label(
+                                egui::RichText::new("Record your voice for transmission")
+                                    .color(TEXT_GRAY)
+                                    .size(12.0),
+                            );
                             ui.add_space(10.0);
-                            ui.label(egui::RichText::new("WiFi")
-                                .color(CYAN).size(16.0));
-                            ui.label(egui::RichText::new("Connect to other devices on the network")
-                                .color(TEXT_GRAY).size(12.0));
+                            ui.label(egui::RichText::new("WiFi").color(CYAN).size(16.0));
+                            ui.label(
+                                egui::RichText::new("Connect to other devices on the network")
+                                    .color(TEXT_GRAY)
+                                    .size(12.0),
+                            );
                         });
 
                     ui.add_space(40.0);
 
-                    if ui.add_sized([220.0, 60.0], egui::Button::new(
-                        egui::RichText::new("Grant Permissions").size(18.0).color(egui::Color32::WHITE)
-                    ).fill(ORANGE).rounding(30.0)).clicked() {
+                    if ui
+                        .add_sized(
+                            [220.0, 60.0],
+                            egui::Button::new(
+                                egui::RichText::new("Grant Permissions")
+                                    .size(18.0)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(ORANGE)
+                            .rounding(30.0),
+                        )
+                        .clicked()
+                    {
                         self.request_permissions();
                     }
 
                     ui.add_space(20.0);
-                    ui.label(egui::RichText::new("Privacy: We don't collect any data")
-                        .color(TEXT_GRAY).size(11.0));
+                    ui.label(
+                        egui::RichText::new("Privacy: We don't collect any data")
+                            .color(TEXT_GRAY)
+                            .size(11.0),
+                    );
                 });
             });
     }
@@ -276,7 +303,7 @@ impl SassyTalkApp {
                         .color(ORANGE).size(28.0));
                     ui.add_space(10.0);
 
-                    let status = self.status_message.lock().unwrap().clone();
+                    let status = self.status_message.lock_or_recover().clone();
                     ui.label(egui::RichText::new(status).color(TEXT_GRAY));
                     ui.add_space(20.0);
 
@@ -306,9 +333,9 @@ impl SassyTalkApp {
         let channel = self.current_channel.load(Ordering::Relaxed);
         let app_state = self.get_app_state();
 
-        let is_connected = app_state == AppState::Connected ||
-                          app_state == AppState::Transmitting ||
-                          app_state == AppState::Receiving;
+        let is_connected = app_state == AppState::Connected
+            || app_state == AppState::Transmitting
+            || app_state == AppState::Receiving;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(DARK_BG))
@@ -327,7 +354,7 @@ impl SassyTalkApp {
                             ui.add_space(20.0);
                             let status_color = if is_connected { GREEN } else { RED };
                             ui.label(egui::RichText::new("*").color(status_color).size(16.0));
-                            let status = self.status_message.lock().unwrap().clone();
+                            let status = self.status_message.lock_or_recover().clone();
                             ui.label(egui::RichText::new(status).color(TEXT_GRAY));
                         });
                     });
@@ -341,22 +368,45 @@ impl SassyTalkApp {
                         .inner_margin(16.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui.add_sized([60.0, 60.0], egui::Button::new(
-                                    egui::RichText::new("-").size(32.0).color(CYAN)
-                                ).fill(DARK_BG).rounding(8.0)).clicked() {
+                                if ui
+                                    .add_sized(
+                                        [60.0, 60.0],
+                                        egui::Button::new(
+                                            egui::RichText::new("-").size(32.0).color(CYAN),
+                                        )
+                                        .fill(DARK_BG)
+                                        .rounding(8.0),
+                                    )
+                                    .clicked()
+                                {
                                     if channel > 1 {
                                         self.current_channel.store(channel - 1, Ordering::Relaxed);
                                     }
                                 }
                                 ui.add_space(20.0);
                                 ui.vertical_centered(|ui| {
-                                    ui.label(egui::RichText::new("CHANNEL").size(12.0).color(TEXT_GRAY));
-                                    ui.label(egui::RichText::new(format!("{:02}", channel)).size(48.0).color(CYAN).strong());
+                                    ui.label(
+                                        egui::RichText::new("CHANNEL").size(12.0).color(TEXT_GRAY),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("{:02}", channel))
+                                            .size(48.0)
+                                            .color(CYAN)
+                                            .strong(),
+                                    );
                                 });
                                 ui.add_space(20.0);
-                                if ui.add_sized([60.0, 60.0], egui::Button::new(
-                                    egui::RichText::new("+").size(32.0).color(CYAN)
-                                ).fill(DARK_BG).rounding(8.0)).clicked() {
+                                if ui
+                                    .add_sized(
+                                        [60.0, 60.0],
+                                        egui::Button::new(
+                                            egui::RichText::new("+").size(32.0).color(CYAN),
+                                        )
+                                        .fill(DARK_BG)
+                                        .rounding(8.0),
+                                    )
+                                    .clicked()
+                                {
                                     if channel < 99 {
                                         self.current_channel.store(channel + 1, Ordering::Relaxed);
                                     }
@@ -369,7 +419,15 @@ impl SassyTalkApp {
                     // PTT Button
                     let button_size = 220.0;
                     let button_color = if ptt_active { ORANGE } else { CARD_BG };
-                    let ring_color = if ptt_active { ORANGE } else { if is_connected { CYAN } else { TEXT_GRAY } };
+                    let ring_color = if ptt_active {
+                        ORANGE
+                    } else {
+                        if is_connected {
+                            CYAN
+                        } else {
+                            TEXT_GRAY
+                        }
+                    };
 
                     let response = ui.add_sized(
                         [button_size, button_size],
@@ -377,11 +435,11 @@ impl SassyTalkApp {
                             egui::RichText::new(if ptt_active { "TX" } else { "PTT" })
                                 .size(36.0)
                                 .color(egui::Color32::WHITE)
-                                .strong()
+                                .strong(),
                         )
                         .fill(button_color)
                         .stroke(egui::Stroke::new(6.0, ring_color))
-                        .rounding(button_size / 2.0)
+                        .rounding(button_size / 2.0),
                     );
 
                     if is_connected {
@@ -400,8 +458,12 @@ impl SassyTalkApp {
 
                     // Status bar
                     let status_bg = match app_state {
-                        AppState::Transmitting => egui::Color32::from_rgba_unmultiplied(255, 140, 0, 50),
-                        AppState::Receiving => egui::Color32::from_rgba_unmultiplied(0, 230, 200, 50),
+                        AppState::Transmitting => {
+                            egui::Color32::from_rgba_unmultiplied(255, 140, 0, 50)
+                        }
+                        AppState::Receiving => {
+                            egui::Color32::from_rgba_unmultiplied(0, 230, 200, 50)
+                        }
                         _ => CARD_BG,
                     };
 
@@ -412,9 +474,15 @@ impl SassyTalkApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let (icon, color, text) = match app_state {
-                                    AppState::Transmitting => ("TX", ORANGE, format!("TRANSMITTING ON CH {}", channel)),
-                                    AppState::Receiving => ("RX", CYAN, "RECEIVING AUDIO".to_string()),
-                                    AppState::Connected => ("--", TEXT_GRAY, "READY - HOLD TO TALK".to_string()),
+                                    AppState::Transmitting => {
+                                        ("TX", ORANGE, format!("TRANSMITTING ON CH {}", channel))
+                                    }
+                                    AppState::Receiving => {
+                                        ("RX", CYAN, "RECEIVING AUDIO".to_string())
+                                    }
+                                    AppState::Connected => {
+                                        ("--", TEXT_GRAY, "READY - HOLD TO TALK".to_string())
+                                    }
                                     _ => ("--", RED, "NOT CONNECTED".to_string()),
                                 };
 
@@ -425,7 +493,7 @@ impl SassyTalkApp {
 
                     ui.add_space(20.0);
 
-                    let transport_label = match self.state_machine.lock().unwrap().as_ref() {
+                    let transport_label = match self.state_machine.lock_or_recover().as_ref() {
                         Some(sm) => match sm.get_active_transport() {
                             ActiveTransport::Wifi => "WiFi",
                             ActiveTransport::WifiDirect => "P2P",
@@ -434,9 +502,14 @@ impl SassyTalkApp {
                         },
                         None => "---",
                     };
-                    ui.label(egui::RichText::new(
-                        format!("v{} | AES-256-GCM | {}", VERSION, transport_label)
-                    ).size(11.0).color(TEXT_GRAY));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "v{} | AES-256-GCM | {}",
+                            VERSION, transport_label
+                        ))
+                        .size(11.0)
+                        .color(TEXT_GRAY),
+                    );
                 });
             });
     }
@@ -447,7 +520,7 @@ impl SassyTalkApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                if let Some(error) = self.last_error.lock().unwrap().as_ref() {
+                if let Some(error) = self.last_error.lock_or_recover().as_ref() {
                     ui.label(egui::RichText::new(error).color(RED));
                 }
 
@@ -455,7 +528,7 @@ impl SassyTalkApp {
 
                 if ui.button("OK").clicked() {
                     self.show_error = false;
-                    *self.last_error.lock().unwrap() = None;
+                    *self.last_error.lock_or_recover() = None;
                 }
             });
     }
@@ -499,9 +572,6 @@ fn android_main(app: android_activity::AndroidApp) {
         ..Default::default()
     };
 
-    eframe::run_native(
-        "Sassy-Talk",
-        options,
-        Box::new(|_cc| Box::new(sassy_app)),
-    ).expect("Failed to start eframe");
+    eframe::run_native("Sassy-Talk", options, Box::new(|_cc| Box::new(sassy_app)))
+        .expect("Failed to start eframe");
 }

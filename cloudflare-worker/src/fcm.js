@@ -29,7 +29,7 @@ const TOKEN_SKEW_MS = 60_000; // refresh a minute early to avoid edge expiry
 // swap doesn't serve a stale token.
 let _accessCache = null; // { key, accessToken, expMs }
 
-export async function sendWakePush(env, token, roomId) {
+export async function sendWakePush(env, token, roomId, opts = {}) {
   if (!env || !env.FCM_SERVICE_ACCOUNT_JSON) {
     return { ok: false, status: 0, error: "FCM not configured", stale: false };
   }
@@ -69,10 +69,16 @@ export async function sendWakePush(env, token, roomId) {
         room: String(roomId),
         ts: wakeTs,
         sentAt: wakeTs,
+        // Non-secret urgency flag so a sleeping phone can raise an alarm-class
+        // notification for a teammate's SOS instead of a generic reconnect.
+        // Carries no content: who/where stays inside the sealed beacon.
+        ...(opts.emergency ? { urgency: "emergency" } : {}),
       },
       android: { priority: "high", ttl: "60s" },
       apns: {
-        headers: { "apns-priority": "10", "apns-push-type": "background" },
+        // Apple requires priority 5 for background pushes; 10 + background
+        // is rejected or downgraded.
+        headers: { "apns-priority": "5", "apns-push-type": "background" },
         payload: { aps: { "content-available": 1 } },
       },
     },
@@ -106,11 +112,18 @@ export async function sendWakePush(env, token, roomId) {
     if (!errCode) errCode = body?.error?.status || "";
   } catch { /* non-JSON error body */ }
 
-  // Only UNREGISTERED means the token is dead. INVALID_ARGUMENT also covers
-  // a malformed request, and treating it as stale let one bad payload field
-  // wipe every wake registration in the room.
-  const stale = res.status === 404 || errCode === "UNREGISTERED";
+  const stale = isFcmTokenDead(res.status, errCode);
   return { ok: false, status: res.status, error: errMsg || errCode || `HTTP ${res.status}`, stale };
+}
+
+/**
+ * Only UNREGISTERED means the token is dead. INVALID_ARGUMENT also covers a
+ * malformed request, and a bare 404 is also what a wrong project_id returns:
+ * treating either as stale let one config mistake wipe every Android wake
+ * registration the first time a wake fired.
+ */
+export function isFcmTokenDead(status, errCode) {
+  return errCode === "UNREGISTERED";
 }
 
 async function getAccessToken(sa) {

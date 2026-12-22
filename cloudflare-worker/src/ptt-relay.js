@@ -24,6 +24,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { listPresence, dropPresence, getPresenceVersion } from "./presence.js";
 import { routeWakePush, anyWakeTransportConfigured } from "./wake-push.js";
+import { verifyCapabilityIdentity, secretsFor, keyIdFor } from "./relay-auth.js";
 
 const MAX_PEERS_PER_ROOM = 16;
 const MAX_DEVICE_NAME_LEN = 100;
@@ -65,8 +66,99 @@ const PUSH_TRIGGER_FRAME_SHAPES = {
   0x15: [12, 13],
   0x17: [16],  // OP_WAKE         — [epoch:u64][senderTsMs:u64]
 };
+// Inner-opcode hints (authenticated-envelope byte 4) for distress beacons:
+// OP_EMERGENCY 0x1A and OP_MANDOWN 0x1D. OP_EMERGENCY_CLEAR (0x1E) is not a
+// distress signal and gets no priority.
+const EMERGENCY_HINTS = new Set([0x1a, 0x1d]);
+// Emergency frames bypass the per-socket token bucket, but at most one per
+// this interval per socket so the hint cannot be used to flood a room.
+const EMERGENCY_RATE_EXEMPT_MS = 500;
+// After an emergency frame, wake pushes in the room ignore the room budget
+// for this long. Beacons repeat every 5 s, so this stays armed while the
+// emergency is live and lapses a minute after stand-down.
+const EMERGENCY_WAKE_WINDOW_MS = 60_000;
+
+// Token lifetime on a live socket. The token is checked at upgrade; current
+// clients never re-authenticate in-band, so a socket is allowed to outlive its
+// token by TOKEN_OVERRUN_SEC before the sweeper closes it. A client that sends
+// {"type":"reauth","token":...} with a fresh token extends its socket. A
+// socket admitted by a key that has since left the active set (AUTH_SECRET
+// rotated and the previous-key window closed) is closed at the next sweep.
+// Both closes use 1001, which every client treats as "reconnect", and a
+// reconnect fetches a fresh token. Neither close runs while the room has a
+// live emergency.
+export const TOKEN_OVERRUN_SEC = 6 * 60 * 60;
+export const REAUTH_CLOSE_CODE = 1001;
+// A lapse close waits until the room has carried no voice or payload
+// frame for this long, so it never cuts into a transmission or the
+// reply to one, and closes at most this many sockets per sweep so a key
+// rotation reconnects a busy room gradually.
+export const AUTH_CLOSE_QUIET_MS = 10_000;
+export const MAX_AUTH_CLOSES_PER_SWEEP = 2;
+
+/**
+ * Why a socket's authorization has lapsed, or null when it is still good.
+ * Sockets admitted before expiry/key tracking existed carry neither field
+ * and are left alone. An empty active-key set means AUTH_SECRET is unset, a
+ * misconfiguration that must not drop every live socket.
+ */
+export function authLapse(session, nowSec, activeKeyIds) {
+  if (!session) return null;
+  if (Number.isFinite(session.tokenExpSec) &&
+      nowSec > session.tokenExpSec + TOKEN_OVERRUN_SEC) {
+    return "Token expired";
+  }
+  if (session.keyId && activeKeyIds && activeKeyIds.size > 0 &&
+      !activeKeyIds.has(session.keyId)) {
+    return "Key rotated";
+  }
+  return null;
+}
+
+// Rate-limit relief for small control frames (PTT_STOP, floor release, ...).
+// When a sender's bucket is empty, up to this many control-shaped frames of
+// at most CONTROL_EXEMPT_MAX_BYTES per second (a PTT_STOP_V2 inside the
+// authenticated envelope is 81 B plus the sender id plus the inner frame,
+// about 130 B with a 36-character install id)
+// still go through, so a release is not lost and peers are not left showing a
+// stuck talker.
+const CONTROL_EXEMPT_PER_SEC = 10;
+const CONTROL_EXEMPT_MAX_BYTES = 192;
+// At most one {"type":"rate_limited"} notice per socket per this interval.
+const RATE_NOTICE_INTERVAL_MS = 1_000;
+
+/** UTF-8 byte length of a text frame, without encoding short strings. */
+export function textByteLength(str) {
+  // Every UTF-16 unit encodes to at most 3 bytes.
+  if (str.length * 3 <= MAX_INBOUND_FRAME_BYTES) return str.length;
+  return new TextEncoder().encode(str).byteLength;
+}
+
+/**
+ * True for an authenticated control envelope whose (GCM-AAD-bound) hint says
+ * it carries an emergency / man-down beacon. The relay cannot verify the
+ * hint, so it only buys delivery priority (rate-limit exemption, wake budget
+ * bypass, alerting push), never authorization.
+ */
+/**
+ * Room ids are the relay's join capability; peer ids address push wakes.
+ * Persisted logs get an 8-character prefix only, enough to correlate.
+ */
+export function logId(id) {
+  const s = String(id ?? "");
+  return s.length > 8 ? `${s.slice(0, 8)}…` : s;
+}
+
+export function looksLikeEmergency(bytes) {
+  if (bytes.length < 5 || bytes[0] !== 0x18) return false;
+  const payloadLen = bytes[1] | (bytes[2] << 8);
+  return bytes.length === 3 + payloadLen && payloadLen >= 30 &&
+    bytes[3] === 1 && EMERGENCY_HINTS.has(bytes[4]);
+}
+
 export function looksLikeTrigger(bytes) {
   if (bytes.length < 3) return false;
+  if (looksLikeEmergency(bytes)) return true;
   // Authenticated control envelope v1:
   // [0x18][len:u16][version=1][inner-opcode hint][nonce||ciphertext].
   // The hint is GCM AAD and receivers reject tampering. The blind relay cannot
@@ -113,6 +205,20 @@ export function attachedPeers(sockets, nowMs) {
  * opcode 0x10..0x20 AND a TLV length that exactly covers the frame. Sealed
  * control (0x18) matches; sealed audio (random nonce first) practically never.
  */
+// HEARTBEAT, RECV_ACK, EOT_ACK: periodic liveness traffic, not a transmission.
+const LIVENESS_OPS = new Set([0x10, 0x11, 0x12]);
+
+/**
+ * A heartbeat or ack, bare or inside the authenticated control envelope
+ * (0x18, version 1, inner-opcode hint at byte 4). Tiny frames count too.
+ */
+export function isLivenessFrame(bytes) {
+  if (bytes.length <= 16) return true;
+  if (!isControlFrameShape(bytes)) return false;
+  if (bytes[0] === 0x18) return bytes.length >= 5 && bytes[3] === 1 && LIVENESS_OPS.has(bytes[4]);
+  return LIVENESS_OPS.has(bytes[0]);
+}
+
 export function isControlFrameShape(bytes) {
   if (bytes.length < 3 || bytes[0] < 0x10 || bytes[0] > 0x20) return false;
   const payloadLen = bytes[1] | (bytes[2] << 8);
@@ -280,6 +386,9 @@ export class PttRoom extends DurableObject {
     // Map<WebSocket, { id: string, device: string, peer: string, joinedAt: number, lastSeenMs: number }>
     // Restored from serialized attachments on wake-up
     this.sessions = new Map();
+    // Treat a freshly woken room as busy, so no lapse close fires before the
+    // room has had a chance to show whether a transmission is under way.
+    this.lastTrafficMs = Date.now();
     // In-memory shadow of "is the sweeper alarm armed?". Previously we
     // called `ctx.storage.getAlarm()` on every binary frame (~50 reads/sec
     // per active speaker) which is a hot-path storage round-trip both in
@@ -374,6 +483,9 @@ export class PttRoom extends DurableObject {
     const tokenVersion = Number.parseInt(
       request.headers.get("X-Sassy-Token-Version") || "0", 10,
     ) || 0;
+    const tokenExpRaw = Number.parseInt(request.headers.get("X-Sassy-Token-Exp") || "", 10);
+    const tokenExpSec = Number.isSafeInteger(tokenExpRaw) ? tokenExpRaw : null;
+    const keyId = request.headers.get("X-Sassy-Key-Id") || "";
     // Also remember which room this DO is — needed when firing FCM pushes.
     if (!this.roomId && roomParam) {
       this.roomId = roomParam;
@@ -386,6 +498,8 @@ export class PttRoom extends DurableObject {
       peer,
       authClass,
       tokenVersion,
+      tokenExpSec,
+      keyId,
       joinedAt: Date.now(),
       lastSeenMs: Date.now(),
       // Per-socket sliding-window rate limit state. Re-initialised on every
@@ -467,7 +581,15 @@ export class PttRoom extends DurableObject {
     }
 
     // Size cap before anything copies, parses or fans the frame out.
-    const inboundSize = typeof message === "string" ? message.length : message.byteLength;
+    const inboundSize = typeof message === "string" ? textByteLength(message) : message.byteLength;
+    // Voice, PTT and SOS frames mark the room busy for lapse closes;
+    // liveness frames (heartbeats and acks, sent every few seconds) do not,
+    // or a connected room would never count as quiet.
+    if (typeof message !== "string" && !isLivenessFrame(message instanceof ArrayBuffer
+      ? new Uint8Array(message)
+      : new Uint8Array(message.buffer, message.byteOffset, message.byteLength))) {
+      this.lastTrafficMs = Date.now();
+    }
     if (inboundSize > MAX_INBOUND_FRAME_BYTES) {
       this.markClosing(ws);
       try { ws.close(1009, "Frame too large"); } catch { /* already closed */ }
@@ -491,7 +613,31 @@ export class PttRoom extends DurableObject {
         RATE_BURST_TOKENS,
         (rlSession.rateTokens ?? RATE_BURST_TOKENS) + (elapsedMs * MAX_MESSAGES_PER_SEC) / 1000,
       );
-      if (rlSession.rateTokens < 1) {
+      let bucketExempt = false;
+      if (rlSession.rateTokens < 1 && typeof message !== "string") {
+        const view = message instanceof ArrayBuffer
+          ? new Uint8Array(message)
+          : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+        const emergency = looksLikeEmergency(view);
+        if (emergency &&
+            now - (rlSession.lastEmergencyExemptMs || 0) >= EMERGENCY_RATE_EXEMPT_MS) {
+          // A distress beacon is never soft-dropped for rate.
+          rlSession.lastEmergencyExemptMs = now;
+          bucketExempt = true;
+        } else if (!emergency && view.length <= CONTROL_EXEMPT_MAX_BYTES &&
+                   isControlFrameShape(view)) {
+          // Small control frame: forward within its own per-window budget.
+          if (rlSession.controlExemptWindowMs !== rlSession.windowStartMs) {
+            rlSession.controlExemptWindowMs = rlSession.windowStartMs;
+            rlSession.controlExemptCount = 0;
+          }
+          if (rlSession.controlExemptCount < CONTROL_EXEMPT_PER_SEC) {
+            rlSession.controlExemptCount++;
+            bucketExempt = true;
+          }
+        }
+      }
+      if (rlSession.rateTokens < 1 && !bucketExempt) {
         // Bucket empty: this sender has outrun the sustained rate for long
         // enough to spend its whole burst allowance. msgCount now counts
         // only over-limit frames in the current window.
@@ -503,9 +649,16 @@ export class PttRoom extends DurableObject {
           return;
         }
         this.droppedRateLimited++;
+        // The sender is plainly alive; a dropped frame must not let the
+        // sweeper reap it as stale.
+        rlSession.lastSeenMs = now;
+        if (now - (rlSession.lastRateNoticeMs || 0) >= RATE_NOTICE_INTERVAL_MS) {
+          rlSession.lastRateNoticeMs = now;
+          try { ws.send(JSON.stringify({ type: "rate_limited" })); } catch { /* peer gone */ }
+        }
         return; // soft-drop this frame; keep the socket
       }
-      rlSession.rateTokens -= 1;
+      if (!bucketExempt) rlSession.rateTokens -= 1;
     }
 
     if (typeof message !== "string") {
@@ -609,6 +762,10 @@ export class PttRoom extends DurableObject {
       // payload length 12 (0x0C 0x00 LE) and total length 15. Both fit
       // within ~32 bytes — well clear of typical audio frame sizes.
       if (looksLikeTrigger(bytes)) {
+        if (looksLikeEmergency(bytes)) {
+          this.emergencyWakeUntilMs = Date.now() + EMERGENCY_WAKE_WINDOW_MS;
+          this.lastTrafficMs = Date.now();
+        }
         this.ctx.waitUntil(this.firePushesForOfflinePeers(sockets));
       }
       return;
@@ -629,6 +786,8 @@ export class PttRoom extends DurableObject {
         try {
           ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
         } catch { /* peer gone */ }
+      } else if (parsed.type === "reauth") {
+        await this.handleReauth(ws, parsed.token);
       } else if (PRIVILEGED_TEXT_CONTROLS.has(parsed.type)) {
         const sess = this.sessions.get(ws);
         if (!sess || sess.authClass !== "terminal" || sess.tokenVersion < 2) {
@@ -653,6 +812,47 @@ export class PttRoom extends DurableObject {
     } catch {
       // Ignore malformed JSON
     }
+  }
+
+  /**
+   * In-band token refresh: {"type":"reauth","token":"<fresh /auth token>"}.
+   * The token must verify for this room under an active key and keep the
+   * socket's identity (same version, auth class and, for v2, peer). On success
+   * the socket's expiry and key id move to the new token's.
+   */
+  async handleReauth(ws, token) {
+    const sess = this.sessions.get(ws);
+    const reply = (obj) => { try { ws.send(JSON.stringify(obj)); } catch { /* peer gone */ } };
+    if (!sess || !this.roomId || typeof token !== "string") {
+      reply({ type: "error", code: "reauth_failed" });
+      return;
+    }
+    const secrets = secretsFor(this.env || {});
+    const identity = await verifyCapabilityIdentity(token, this.roomId, secrets);
+    const sameIdentity = !identity.error &&
+      identity.authClass === sess.authClass &&
+      identity.version === sess.tokenVersion &&
+      (identity.version !== 2 || identity.peer === sess.peer);
+    if (!sameIdentity) {
+      reply({ type: "error", code: "reauth_failed" });
+      return;
+    }
+    sess.tokenExpSec = identity.expSec;
+    sess.keyId = await keyIdFor(secrets[identity.keyIndex]);
+    sess.lastSeenMs = Date.now();
+    try { ws.serializeAttachment(sess); } catch { /* socket gone */ }
+    reply({ type: "reauth_ok", expires_at: identity.expSec });
+  }
+
+  /** Ids of the currently active signing keys; recomputed when they change. */
+  async activeKeyIds() {
+    const secrets = secretsFor(this.env || {});
+    const sig = secrets.join("\n");
+    if (!this.keyIdCache || this.keyIdCache.sig !== sig) {
+      const ids = new Set(await Promise.all(secrets.map((k) => keyIdFor(k))));
+      this.keyIdCache = { sig, ids };
+    }
+    return this.keyIdCache.ids;
   }
 
   /**
@@ -687,6 +887,18 @@ export class PttRoom extends DurableObject {
   async alarm() {
     const now = Date.now();
     let liveCount = 0;
+    // Authorization lapses are not enforced while the room has a live
+    // emergency: a forced reconnect must never cut into distress traffic.
+    const emergencyLive = now <= (this.emergencyWakeUntilMs || 0);
+    const roomQuiet = now - (this.lastTrafficMs || 0) >= AUTH_CLOSE_QUIET_MS;
+    let keyIds = emergencyLive || !roomQuiet ? null : await this.activeKeyIds();
+    // Frames can arrive while the key ids are hashed: re-check before closing.
+    if (keyIds && (Date.now() - (this.lastTrafficMs || 0) < AUTH_CLOSE_QUIET_MS ||
+        Date.now() <= (this.emergencyWakeUntilMs || 0))) {
+      keyIds = null;
+    }
+    let authClosesLeft = MAX_AUTH_CLOSES_PER_SWEEP;
+    const nowSec = Math.floor(now / 1000);
 
     for (const ws of this.ctx.getWebSockets()) {
       if (!this.sessions.has(ws)) {
@@ -706,6 +918,15 @@ export class PttRoom extends DurableObject {
         this.announcePartnerOffline(ws, session);
         try { ws.serializeAttachment({ ...session, offlineNotified: true }); } catch {}
         try { ws.close(1001, "Heartbeat stale"); } catch {}
+        this.sessions.delete(ws);
+      } else if (keyIds && authClosesLeft > 0 && authLapse(session, nowSec, keyIds)) {
+        authClosesLeft--;
+        // Same close path as a stale socket: peers are told it left, and the
+        // client reconnects with a freshly fetched token.
+        this.bufferUntilMs = now + BUFFER_TTL_MS;
+        this.announcePartnerOffline(ws, session);
+        try { ws.serializeAttachment({ ...session, offlineNotified: true }); } catch {}
+        try { ws.close(REAUTH_CLOSE_CODE, authLapse(session, nowSec, keyIds)); } catch {}
         this.sessions.delete(ws);
       } else {
         liveCount++;
@@ -812,7 +1033,10 @@ export class PttRoom extends DurableObject {
       this.fcmRoomWindowStartMs = winNow;
       this.fcmRoomPushCount = 0;
     }
-    if (this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) return; // budget exhausted this window
+    // An active emergency is never silenced by the room budget (D3); the
+    // per-peer cooldown still bounds pushes to one per peer per 10 s.
+    const emergency = winNow <= (this.emergencyWakeUntilMs || 0);
+    if (!emergency && this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) return; // budget exhausted this window
 
     // Build the set of currently-attached peerIds.
     // A socket we closed can linger in getWebSockets() until the peer
@@ -851,7 +1075,7 @@ export class PttRoom extends DurableObject {
     for (const row of this.presenceCache.list) {
       const { peer, token, platform } = row;
       if (attached.has(peer)) continue; // peer is online — no push needed
-      if (this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) break; // room budget hit
+      if (!emergency && this.fcmRoomPushCount >= FCM_ROOM_PUSH_BUDGET) break; // room budget hit
       const lastMs = this.lastFcmPushMs.get(peer) || 0;
       if (now - lastMs < FCM_PUSH_COOLDOWN_MS) continue; // cooled down
       this.lastFcmPushMs.set(peer, now);
@@ -861,19 +1085,19 @@ export class PttRoom extends DurableObject {
       this.bufferUntilMs = now + BUFFER_TTL_MS;
 
       try {
-        const r = await routeWakePush(this.env, { token, platform }, this.roomId);
+        const r = await routeWakePush(this.env, { token, platform }, this.roomId, { emergency });
         if (!r.ok && r.stale) {
           // Provider said the token is dead; drop the presence row so we don't
           // keep trying. The app re-registers on next launch / token refresh.
           await dropPresence(this.env, this.roomId, peer);
           // Also drop from cache so this iteration doesn't try again.
           this.presenceCache.list = this.presenceCache.list.filter((p) => p.peer !== peer);
-          console.warn(`wake token stale (${platform || "fcm"}), dropped presence: room=${this.roomId} peer=${peer}`);
+          console.warn(`wake token stale (${platform || "fcm"}), dropped presence: room=${logId(this.roomId)} peer=${logId(peer)}`);
         } else if (!r.ok) {
-          console.warn(`wake push failed (${platform || "fcm"}) status=${r.status} room=${this.roomId} peer=${peer}: ${r.error}`);
+          console.warn(`wake push failed (${platform || "fcm"}) status=${r.status} room=${logId(this.roomId)} peer=${logId(peer)}: ${r.error}`);
         }
       } catch (e) {
-        console.error(`wake push exception room=${this.roomId} peer=${peer}: ${e.message}`);
+        console.error(`wake push exception room=${logId(this.roomId)} peer=${logId(peer)}: ${e.message}`);
       }
     }
   }

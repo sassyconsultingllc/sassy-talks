@@ -64,18 +64,17 @@
 
 use crate::crypto::{CryptoSession, KeyExchange};
 
-use x25519_dalek::{EphemeralSecret, PublicKey};
 use aes_gcm::aead::OsRng;
 use hkdf::Hkdf;
-use sha2::Sha256;
-use zeroize::Zeroizing;
 use log::info;
+use sha2::Sha256;
+use x25519_dalek::{EphemeralSecret, PublicKey};
+use zeroize::Zeroizing;
 
 use ml_kem::{
-    EncapsulationKey, MlKem768,
-    array::{Array, typenum::Unsigned},
+    array::{typenum::Unsigned, Array},
     kem::{Decapsulate, Encapsulate, Kem, KeyExport, KeySizeUser},
-    DecapsulationKey,
+    DecapsulationKey, EncapsulationKey, MlKem768,
 };
 
 /// Length of an X25519 public key in bytes (Curve25519 u-coordinate).
@@ -99,8 +98,7 @@ pub const MLKEM768_ENCAPS_KEY_LEN: usize =
 ///
 /// Derived from `<MlKem768 as Kem>::CiphertextSize` via `Unsigned::USIZE`.
 /// For ML-KEM-768 this is 1088. Again, never hardcoded.
-pub const MLKEM768_CIPHERTEXT_LEN: usize =
-    <<MlKem768 as Kem>::CiphertextSize as Unsigned>::USIZE;
+pub const MLKEM768_CIPHERTEXT_LEN: usize = <<MlKem768 as Kem>::CiphertextSize as Unsigned>::USIZE;
 
 /// Total length of the initiator's on-wire public material:
 /// X25519 public key || ML-KEM-768 encapsulation key.
@@ -150,8 +148,14 @@ const HYBRID_PSK_HKDF_INFO: &[u8] = b"sassytalkie-psk-hybrid-pqc-v1";
 /// two ephemeral primitives holds — and crucially, a LATER compromise of the PSK
 /// does not expose past sessions, because the ephemeral secrets are gone (forward
 /// secrecy). Concatenation (not XOR) keeps the combiner a sound dual/tri-PRF.
-fn combine_secrets_with_psk(psk: &[u8; 32], x25519_shared: &[u8], mlkem_shared: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut ikm = Zeroizing::new(Vec::with_capacity(32 + x25519_shared.len() + mlkem_shared.len()));
+fn combine_secrets_with_psk(
+    psk: &[u8; 32],
+    x25519_shared: &[u8],
+    mlkem_shared: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(
+        32 + x25519_shared.len() + mlkem_shared.len(),
+    ));
     ikm.extend_from_slice(psk);
     ikm.extend_from_slice(x25519_shared);
     ikm.extend_from_slice(mlkem_shared);
@@ -195,7 +199,10 @@ impl HybridInitiatorMessage {
         let mut x25519_public = [0u8; X25519_PUBLIC_LEN];
         x25519_public.copy_from_slice(&bytes[..X25519_PUBLIC_LEN]);
         let mlkem_encaps_key = bytes[X25519_PUBLIC_LEN..].to_vec();
-        Ok(Self { x25519_public, mlkem_encaps_key })
+        Ok(Self {
+            x25519_public,
+            mlkem_encaps_key,
+        })
     }
 }
 
@@ -230,7 +237,10 @@ impl HybridResponderMessage {
         let mut x25519_public = [0u8; X25519_PUBLIC_LEN];
         x25519_public.copy_from_slice(&bytes[..X25519_PUBLIC_LEN]);
         let mlkem_ciphertext = bytes[X25519_PUBLIC_LEN..].to_vec();
-        Ok(Self { x25519_public, mlkem_ciphertext })
+        Ok(Self {
+            x25519_public,
+            mlkem_ciphertext,
+        })
     }
 }
 
@@ -271,7 +281,12 @@ impl HybridKeyExchange {
         let (mlkem_dk, mlkem_ek) = MlKem768::generate_keypair();
         let mlkem_ek_bytes = mlkem_ek.to_bytes().to_vec();
 
-        Self { x25519_secret, x25519_public, mlkem_dk, mlkem_ek_bytes }
+        Self {
+            x25519_secret,
+            x25519_public,
+            mlkem_dk,
+            mlkem_ek_bytes,
+        }
     }
 
     /// The public message the initiator sends to the responder:
@@ -292,6 +307,9 @@ impl HybridKeyExchange {
         // --- Classical half: raw X25519 DH (we need the bytes for the combiner).
         let their_public = PublicKey::from(response.x25519_public);
         let x25519_shared = self.x25519_secret.diffie_hellman(&their_public);
+        if !x25519_shared.was_contributory() {
+            return Err("X25519: peer sent a low-order public key".to_string());
+        }
 
         // --- Post-quantum half: ML-KEM decapsulation of the responder's CT.
         let ct = decode_mlkem_ciphertext(&response.mlkem_ciphertext)?;
@@ -322,12 +340,17 @@ impl Default for HybridKeyExchange {
 /// together with the established `CryptoSession`. Both sides derive an identical
 /// key because each computes the same X25519 DH output and the same ML-KEM
 /// shared secret (encapsulation on this side, decapsulation on the initiator's).
-pub fn respond(initiator: &HybridInitiatorMessage) -> Result<(HybridResponderMessage, CryptoSession), String> {
+pub fn respond(
+    initiator: &HybridInitiatorMessage,
+) -> Result<(HybridResponderMessage, CryptoSession), String> {
     // --- Classical half: our own ephemeral, raw DH against the initiator's key.
     let our_secret = EphemeralSecret::random_from_rng(OsRng);
     let our_x25519_public = *PublicKey::from(&our_secret).as_bytes();
     let their_public = PublicKey::from(initiator.x25519_public);
     let x25519_shared = our_secret.diffie_hellman(&their_public);
+    if !x25519_shared.was_contributory() {
+        return Err("X25519: peer sent a low-order public key".to_string());
+    }
 
     // --- Post-quantum half: encapsulate to the initiator's encapsulation key.
     let ek = decode_mlkem_encaps_key(&initiator.mlkem_encaps_key)?;
@@ -367,7 +390,10 @@ pub struct PskHybridInitiator {
 impl PskHybridInitiator {
     /// Start a PSK-authenticated hybrid exchange. `psk` is the QR pre-shared key.
     pub fn new(psk: &[u8; 32]) -> Self {
-        Self { psk: Zeroizing::new(*psk), hkx: HybridKeyExchange::new() }
+        Self {
+            psk: Zeroizing::new(*psk),
+            hkx: HybridKeyExchange::new(),
+        }
     }
 
     /// The public message to send to the responder (identical wire shape to the
@@ -381,10 +407,17 @@ impl PskHybridInitiator {
         // Destructure to move the one-shot secrets out (HybridKeyExchange has no
         // Drop impl, so this is allowed and the moved fields still zeroize).
         let PskHybridInitiator { psk, hkx } = self;
-        let HybridKeyExchange { x25519_secret, mlkem_dk, .. } = hkx;
+        let HybridKeyExchange {
+            x25519_secret,
+            mlkem_dk,
+            ..
+        } = hkx;
 
         let their_public = PublicKey::from(response.x25519_public);
         let x25519_shared = x25519_secret.diffie_hellman(&their_public);
+        if !x25519_shared.was_contributory() {
+            return Err("X25519: peer sent a low-order public key".to_string());
+        }
 
         let ct = decode_mlkem_ciphertext(&response.mlkem_ciphertext)?;
         let mlkem_shared = mlkem_dk.decapsulate(&ct);
@@ -406,6 +439,9 @@ pub fn psk_hybrid_respond(
     let our_x25519_public = *PublicKey::from(&our_secret).as_bytes();
     let their_public = PublicKey::from(initiator.x25519_public);
     let x25519_shared = our_secret.diffie_hellman(&their_public);
+    if !x25519_shared.was_contributory() {
+        return Err("X25519: peer sent a low-order public key".to_string());
+    }
 
     let ek = decode_mlkem_encaps_key(&initiator.mlkem_encaps_key)?;
     let (ct, mlkem_shared) = ek.encapsulate();
@@ -447,8 +483,7 @@ fn decode_mlkem_ciphertext(bytes: &[u8]) -> Result<ml_kem::Ciphertext<MlKem768>,
             MLKEM768_CIPHERTEXT_LEN
         ));
     }
-    Array::try_from(bytes)
-        .map_err(|_| "ML-KEM-768 ciphertext failed length decode".to_string())
+    Array::try_from(bytes).map_err(|_| "ML-KEM-768 ciphertext failed length decode".to_string())
 }
 
 /// Negotiated key-exchange suite.
@@ -530,12 +565,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hybrid_respond_rejects_low_order_x25519() {
+        let hkx = HybridKeyExchange::new();
+        let mut msg = hkx.initiator_message();
+        msg.x25519_public = [0u8; 32];
+        assert!(respond(&msg).is_err());
+        assert!(psk_hybrid_respond(&[7u8; 32], &msg).is_err());
+    }
+
+    #[test]
     fn test_size_constants_match_mlkem768() {
         // These are the published FIPS 203 ML-KEM-768 sizes. We assert the
         // crate-derived constants equal them — if a future ml-kem bump silently
         // changed an encoding, this test catches it before it reaches the wire.
-        assert_eq!(MLKEM768_ENCAPS_KEY_LEN, 1184, "ML-KEM-768 encaps key is 1184 B");
-        assert_eq!(MLKEM768_CIPHERTEXT_LEN, 1088, "ML-KEM-768 ciphertext is 1088 B");
+        assert_eq!(
+            MLKEM768_ENCAPS_KEY_LEN, 1184,
+            "ML-KEM-768 encaps key is 1184 B"
+        );
+        assert_eq!(
+            MLKEM768_CIPHERTEXT_LEN, 1088,
+            "ML-KEM-768 ciphertext is 1088 B"
+        );
         assert_eq!(HYBRID_INIT_MSG_LEN, 32 + 1184);
         assert_eq!(HYBRID_RESP_MSG_LEN, 32 + 1088);
     }
@@ -579,7 +629,10 @@ mod tests {
         let mut resp_session = resp_session;
         let ct = resp_session.encrypt(b"frame").unwrap();
         // Initiator derived a different key → GCM tag check fails.
-        assert!(init_session.decrypt(&ct).is_err(), "tampered ML-KEM CT must break the key");
+        assert!(
+            init_session.decrypt(&ct).is_err(),
+            "tampered ML-KEM CT must break the key"
+        );
     }
 
     #[test]
@@ -596,7 +649,10 @@ mod tests {
 
         let mut resp_session = resp_session;
         let ct = resp_session.encrypt(b"frame").unwrap();
-        assert!(init_session.decrypt(&ct).is_err(), "tampered X25519 key must break the key");
+        assert!(
+            init_session.decrypt(&ct).is_err(),
+            "tampered X25519 key must break the key"
+        );
     }
 
     #[test]
@@ -630,7 +686,10 @@ mod tests {
         let init_session = initiator.complete(&resp_msg).unwrap();
 
         let ct = resp_session.encrypt(b"frame").unwrap();
-        assert!(init_session.decrypt(&ct).is_err(), "different PSK must break the session");
+        assert!(
+            init_session.decrypt(&ct).is_err(),
+            "different PSK must break the session"
+        );
     }
 
     #[test]
@@ -651,14 +710,26 @@ mod tests {
         let none = 0u8;
         let hybrid = CAP_HYBRID_PQC;
         // Both advertise hybrid → Hybrid.
-        assert_eq!(KexSuite::from_capabilities(hybrid, hybrid), KexSuite::Hybrid);
+        assert_eq!(
+            KexSuite::from_capabilities(hybrid, hybrid),
+            KexSuite::Hybrid
+        );
         // Either side missing the bit → Classical (backward-compatible fallback).
-        assert_eq!(KexSuite::from_capabilities(hybrid, none), KexSuite::Classical);
-        assert_eq!(KexSuite::from_capabilities(none, hybrid), KexSuite::Classical);
+        assert_eq!(
+            KexSuite::from_capabilities(hybrid, none),
+            KexSuite::Classical
+        );
+        assert_eq!(
+            KexSuite::from_capabilities(none, hybrid),
+            KexSuite::Classical
+        );
         // The all-zero capabilities every existing build sends → Classical.
         assert_eq!(KexSuite::from_capabilities(none, none), KexSuite::Classical);
         // Unrelated capability bits set alongside hybrid must not disturb it.
-        assert_eq!(KexSuite::from_capabilities(hybrid | 0x80, hybrid | 0x40), KexSuite::Hybrid);
+        assert_eq!(
+            KexSuite::from_capabilities(hybrid | 0x80, hybrid | 0x40),
+            KexSuite::Hybrid
+        );
         // Unrelated bits WITHOUT the hybrid bit must not be misread as hybrid.
         assert_eq!(KexSuite::from_capabilities(0xFE, 0xFE), KexSuite::Classical);
         // This build advertises hybrid support.

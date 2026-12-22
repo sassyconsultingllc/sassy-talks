@@ -106,6 +106,9 @@ bool sassytalkie_set_psk(const char* _Nullable key_b64);
 /// QR. The cross-platform pairing entry point.
 uint8_t sassytalkie_import_session_qr(const char* _Nullable qr_json);
 
+/// Re-install a Keychain-saved session on relaunch (MDM tag not re-checked). 0 on failure.
+uint8_t sassytalkie_restore_session_qr(const char* _Nullable qr_json);
+
 /// Host a channel: mint a fresh session QR (the JSON another device scans) and
 /// install its key locally so the host can TX/RX too. Returns the QR JSON to
 /// render (must free with sassytalkie_free_string), or NULL on failure.
@@ -198,6 +201,9 @@ bool sassytalkie_peer_speaking(void);
 
 /// One-shot PTT rejection reason (must free with sassytalkie_free_string), or NULL.
 char* _Nullable sassytalkie_take_ptt_reject(void);
+
+/// JSON array of active peer SOS / man-down incidents. Free with sassytalkie_free_string.
+char* _Nullable sassytalkie_peer_emergencies_json(void);
 
 /// Seal session-QR JSON for POST /share. Returns JSON
 /// {"blob_b64":"...","key_b64url":"..."} (free with sassytalkie_free_string), or NULL.

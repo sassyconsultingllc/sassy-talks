@@ -69,7 +69,6 @@ export default function App() {
 
   // Network settings state
   const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
-  const [encryptionEnabled, setEncryptionEnabled] = useState(true);
   const [randomPortEnabled, setRandomPortEnabled] = useState(true);
 
   // Cellular relay (internet transport) state
@@ -134,7 +133,6 @@ export default function App() {
         try {
           const netInfo = await invoke<NetworkInfo>('get_network_info');
           setNetworkInfo(netInfo);
-          setEncryptionEnabled(netInfo.encryption_enabled);
           setRandomPortEnabled(netInfo.use_random_port);
         } catch (e) {
           console.warn('Failed to get network info:', e);
@@ -152,12 +150,26 @@ export default function App() {
     // `audio_level` / `receiving` events; do not subscribe to dead event names.
     let hadPeers = false;
     let wasReceiving = false;
+    const alertedEmergencies = new Set<string>();
 
     // Status polling (250ms for status + peers, no network info here)
     statusIntervalRef.current = window.setInterval(async () => {
       try {
         const s = await invoke<AppStatus>('get_status');
         setStatus(s);
+        // A teammate's SOS: alarm once per incident, banner until cleared.
+        const active = new Set((s.peer_emergencies ?? []).map((e) => e.raised_by));
+        for (const e of s.peer_emergencies ?? []) {
+          if (!alertedEmergencies.has(e.raised_by)) {
+            alertedEmergencies.add(e.raised_by);
+            Sounds.error();
+            window.setTimeout(() => Sounds.error(), 400);
+            window.setTimeout(() => Sounds.error(), 800);
+          }
+        }
+        for (const sender of Array.from(alertedEmergencies)) {
+          if (!active.has(sender)) alertedEmergencies.delete(sender);
+        }
         setIsTransmitting(s.is_transmitting);
         setIsReceiving(s.is_receiving);
         if (s.tx_notice) {
@@ -266,25 +278,42 @@ export default function App() {
   // Walkie Functions
   // ============================================================================
 
+  // PTT intent lives in refs, not React state: state only flips after the
+  // start_transmit promise resolves (floor claim + audio init), so a release
+  // that arrived earlier used to be ignored and the mic stayed hot until the
+  // 60 s ceiling. Release is always honoured, including mid-start.
+  const pttPressedRef = useRef(false);
+  const txStartingRef = useRef(false);
+  const txActiveRef = useRef(false);
+
   const startTransmit = async () => {
-    if (isTransmitting) return;
+    if (txActiveRef.current || txStartingRef.current) return;
     setError(null);
+    txStartingRef.current = true;
     try {
       await invoke('start_transmit');
+      txActiveRef.current = true;
       setIsTransmitting(true);
       Sounds.pttStart();
+      if (!pttPressedRef.current) {
+        // Released while the start was in flight.
+        await stopTransmit();
+      }
     } catch (e) {
       console.error('Failed to start transmit:', e);
       setError(`Transmit failed: ${e}`);
       Sounds.error();
+    } finally {
+      txStartingRef.current = false;
     }
   };
 
   const stopTransmit = async () => {
-    if (!isTransmitting) return;
+    if (!txActiveRef.current) return;
+    txActiveRef.current = false;
+    setIsTransmitting(false);
     try {
       await invoke('stop_transmit');
-      setIsTransmitting(false);
       // Roger beep is handled by the backend (plays locally via CPAL + sends to peers)
     } catch (e) {
       console.error('Failed to stop transmit:', e);
@@ -396,19 +425,6 @@ export default function App() {
   // Network Settings Handlers
   // ==========================================================================
 
-  const handleEncryptionChange = async (enabled: boolean) => {
-    setEncryptionEnabled(enabled);
-    try {
-      await invoke('set_encryption_enabled', { enabled });
-      // Refresh network info
-      const netInfo = await invoke<NetworkInfo>('get_network_info');
-      setNetworkInfo(netInfo);
-    } catch (e) {
-      console.error('Failed to set encryption:', e);
-      setError(`Failed to set encryption: ${e}`);
-    }
-  };
-
   const handleRandomPortChange = async (enabled: boolean) => {
     setRandomPortEnabled(enabled);
     try {
@@ -494,18 +510,19 @@ export default function App() {
   const handlePttDown = useCallback(() => {
     // Allow PTT when local discovery is active OR a cellular relay session is
     // joined (TX fans out to every live plane so mixed-protocol peers hear us).
-    if (!isTransmitting && (isSearching || cellularRoom !== null)) {
+    if (isSearching || cellularRoom !== null) {
+      pttPressedRef.current = true;
       startTransmit();
     }
-  }, [isTransmitting, isSearching, cellularRoom]);
+  }, [isSearching, cellularRoom]);
 
   const handlePttUp = useCallback(() => {
-    if (isTransmitting) {
-      stopTransmit();
-    }
-  }, [isTransmitting]);
+    pttPressedRef.current = false;
+    stopTransmit();
+  }, []);
 
-  // Keyboard PTT
+  // Keyboard PTT. Key-up and focus loss always release, whatever view is
+  // showing, so a held key plus Alt-Tab or a view switch cannot strand TX.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !e.repeat && currentView === 'walkie') {
@@ -515,18 +532,29 @@ export default function App() {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && currentView === 'walkie') {
-        e.preventDefault();
+      if (e.code === 'Space') {
+        if (currentView === 'walkie') e.preventDefault();
         handlePttUp();
       }
     };
 
+    const releaseOnFocusLoss = () => handlePttUp();
+    const releaseOnHidden = () => {
+      if (document.visibilityState === 'hidden') handlePttUp();
+    };
+
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', releaseOnFocusLoss);
+    window.addEventListener('pointerup', releaseOnFocusLoss);
+    document.addEventListener('visibilitychange', releaseOnHidden);
 
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', releaseOnFocusLoss);
+      window.removeEventListener('pointerup', releaseOnFocusLoss);
+      document.removeEventListener('visibilitychange', releaseOnHidden);
     };
   }, [currentView, handlePttDown, handlePttUp]);
 
@@ -674,6 +702,7 @@ export default function App() {
           onMouseLeave={handlePttUp}
           onTouchStart={(e) => { e.preventDefault(); handlePttDown(); }}
           onTouchEnd={(e) => { e.preventDefault(); handlePttUp(); }}
+          onTouchCancel={handlePttUp}
           disabled={!canTalk}
         >
           <span className="ptt-icon">{isTransmitting ? <IconRecording size={48} /> : <IconMic size={48} />}</span>
@@ -919,10 +948,7 @@ export default function App() {
           <h3>Security</h3>
           <div className="setting-row">
             <span className="setting-label">End-to-End Encryption</span>
-            <label className="toggle">
-              <input type="checkbox" checked={encryptionEnabled} onChange={(e) => handleEncryptionChange(e.target.checked)} />
-              <span className="toggle-slider"></span>
-            </label>
+            <span className="setting-value secure">Always on</span>
           </div>
           <div className="setting-row">
             <span className="setting-label">Encryption Status</span>
@@ -991,6 +1017,16 @@ export default function App() {
 
   return (
     <div className="app">
+      {(status?.peer_emergencies ?? []).map((e) => (
+        <div className="emergency-banner" role="alert" key={e.raised_by}>
+          <strong>{e.kind === 'mandown' ? 'MAN DOWN' : 'SOS'}: {e.sender}</strong>
+          {e.lat != null && e.lon != null && (
+            <span> {e.lat.toFixed(5)}, {e.lon.toFixed(5)}</span>
+          )}
+          {e.note && <span> - {e.note}</span>}
+          {!e.sealed && <span> (sender not verified)</span>}
+        </div>
+      ))}
       {currentView === 'lobby' && renderLobby()}
       {currentView === 'walkie' && renderWalkie()}
       {currentView === 'settings' && renderSettings()}

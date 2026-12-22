@@ -127,6 +127,11 @@ class SassyTalkFcmService : FirebaseMessagingService() {
         }
         val room = data["room"] ?: ""
         val wakeTs = data["ts"] ?: data["sentAt"]
+        // Content-free flag set by the relay when the wake was triggered by a
+        // teammate's SOS / man-down beacon. Who and where stay in the sealed
+        // beacon; this only decides how loudly to wake the user.
+        val emergency = data["urgency"] == "emergency"
+        if (emergency) postEmergencyWakeNotification(room)
         // Room ids are relay capabilities: log only a prefix.
         Log.i(TAG, "WAKE push received room=${room.take(8)} ts=$wakeTs")
 
@@ -164,6 +169,36 @@ class SassyTalkFcmService : FirebaseMessagingService() {
                 Log.i(TAG, "WAKE cold → visible notification room=${room.take(8)}")
                 postWakeNotification(room)
             }
+        }
+    }
+
+    private fun postEmergencyWakeNotification(room: String) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        EmergencyNotifications.ensureChannel(applicationContext)
+        val launch = Intent(applicationContext, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(WalkieService.EXTRA_ROOM, room)
+        }
+        val pi = PendingIntent.getActivity(
+            applicationContext,
+            42,
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = NotificationCompat.Builder(this, EmergencyNotifications.CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle("Sassy-Talk emergency")
+            .setContentText("A teammate raised an emergency. Tap to open the radio.")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+        try {
+            nm.notify(EmergencyNotifications.WAKE_ID, n)
+        } catch (t: Throwable) {
+            Log.w(TAG, "emergency wake notification failed: ${t.message}")
         }
     }
 

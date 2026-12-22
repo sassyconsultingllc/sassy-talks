@@ -1,16 +1,16 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-KUNU5X76PNP4
+use crate::jni_bridge::get_jvm;
 /// Permissions Module - Runtime Permission Requests for Android
 ///
 /// Handles Android 6.0+ runtime permission requests via JNI
 /// Required for: Microphone access, WiFi/Network
 ///
 /// Copyright 2025 Sassy Consulting LLC. All rights reserved.
-
-use log::{error, info, warn};
-use crate::jni_bridge::get_jvm;
+use crate::jni_util::JniClean;
 use jni::objects::{JObject, JString, JValue};
+use log::{error, info, warn};
 
 /// Permission state
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,8 +51,8 @@ impl AppPermissions {
 }
 
 /// Permission constants from Android SDK
-const PERMISSION_GRANTED: i32 = 0;  // PackageManager.PERMISSION_GRANTED
-const PERMISSION_DENIED: i32 = -1;  // PackageManager.PERMISSION_DENIED
+const PERMISSION_GRANTED: i32 = 0; // PackageManager.PERMISSION_GRANTED
+const PERMISSION_DENIED: i32 = -1; // PackageManager.PERMISSION_DENIED
 
 /// Permission manager with real JNI implementation
 pub struct PermissionManager {
@@ -88,7 +88,7 @@ impl PermissionManager {
         };
 
         // Get application context via ActivityThread
-        let activity_thread_class = match env.find_class("android/app/ActivityThread") {
+        let activity_thread_class = match env.find_class_clean("android/app/ActivityThread") {
             Ok(c) => c,
             Err(e) => {
                 error!("Failed to find ActivityThread: {}", e);
@@ -96,11 +96,11 @@ impl PermissionManager {
             }
         };
 
-        let current_app = match env.call_static_method(
+        let current_app = match env.call_static_clean(
             activity_thread_class,
             "currentApplication",
             "()Landroid/app/Application;",
-            &[]
+            &[],
         ) {
             Ok(r) => match r.l() {
                 Ok(obj) => obj,
@@ -116,11 +116,11 @@ impl PermissionManager {
         };
 
         // Get context
-        let context = match env.call_method(
+        let context = match env.call_clean(
             &current_app,
             "getApplicationContext",
             "()Landroid/content/Context;",
-            &[]
+            &[],
         ) {
             Ok(r) => match r.l() {
                 Ok(obj) => obj,
@@ -145,7 +145,7 @@ impl PermissionManager {
         };
 
         // Call ContextCompat.checkSelfPermission(context, permission)
-        let compat_class = match env.find_class("androidx/core/content/ContextCompat") {
+        let compat_class = match env.find_class_clean("androidx/core/content/ContextCompat") {
             Ok(c) => c,
             Err(_) => {
                 // Fallback to Context.checkSelfPermission for older apps
@@ -153,11 +153,14 @@ impl PermissionManager {
             }
         };
 
-        let result = match env.call_static_method(
+        let result = match env.call_static_clean(
             compat_class,
             "checkSelfPermission",
             "(Landroid/content/Context;Ljava/lang/String;)I",
-            &[JValue::Object(&context), JValue::Object(&permission_jstr.into())]
+            &[
+                JValue::Object(&context),
+                JValue::Object(&permission_jstr.into()),
+            ],
         ) {
             Ok(r) => match r.i() {
                 Ok(i) => i,
@@ -187,14 +190,14 @@ impl PermissionManager {
         &self,
         env: &mut jni::JNIEnv<'a>,
         context: &JObject<'a>,
-        permission: &JString<'a>
+        permission: &JString<'a>,
     ) -> PermissionState {
         let permission_obj: JObject<'a> = unsafe { JObject::from_raw(permission.as_raw()) };
-        let result = match env.call_method(
+        let result = match env.call_clean(
             context,
             "checkSelfPermission",
             "(Ljava/lang/String;)I",
-            &[JValue::Object(&permission_obj)]
+            &[JValue::Object(&permission_obj)],
         ) {
             Ok(r) => match r.i() {
                 Ok(i) => i,
@@ -284,9 +287,13 @@ impl PermissionManager {
             "android.permission.RECORD_AUDIO" => {
                 "Microphone permission is required to record your voice when you \
                  press the Push-to-Talk button. Without this, you cannot transmit \
-                 audio to other users.".to_string()
+                 audio to other users."
+                    .to_string()
             }
-            _ => format!("Permission {} is required for app functionality.", permission)
+            _ => format!(
+                "Permission {} is required for app functionality.",
+                permission
+            ),
         }
     }
 }

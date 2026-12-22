@@ -29,7 +29,10 @@ head_sampling_rate = 1
 enabled = true
 head_sampling_rate = 1
 persist = true
-invocation_logs = true
+# Invocation logs persist each request URL, and mobile clients send the room
+# id and a short-lived capability token in the /ws and /auth query strings.
+# Keep them off; console logs below redact ids to a prefix.
+invocation_logs = false
 
 [observability.traces]
 enabled = false

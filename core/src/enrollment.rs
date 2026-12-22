@@ -46,7 +46,11 @@ impl Role {
 }
 
 /// HMAC-SHA256(room_secret, domain || room_id || peer_id). Hex lowercase.
-pub fn room_secret_proof(room_secret: &[u8], room_id: &str, peer_id: &str) -> Result<String, &'static str> {
+pub fn room_secret_proof(
+    room_secret: &[u8],
+    room_id: &str,
+    peer_id: &str,
+) -> Result<String, &'static str> {
     if room_secret.len() != 32 {
         return Err("room secret must be 32 bytes");
     }
@@ -82,6 +86,38 @@ pub fn enrollment_token_acceptable(required_token: Option<&str>, presented: Opti
             None => false,
             Some(got) => bool::from(required.as_bytes().ct_eq(got.as_bytes())),
         },
+    }
+}
+
+const ENROLL_TAG_DOMAIN: &[u8] = b"sassytalkie-enroll-tag-v1";
+
+/// Tag a managed device adds to the session QR it generates:
+/// HMAC-SHA256(key = enrollment token, domain || 0 || room_id), hex lowercase.
+/// Proves the QR came from a device holding the fleet's MDM token without
+/// putting the token itself in the QR. Android computes the same value in
+/// `EnrollmentProof.enrollmentTag` (shared test vector below).
+pub fn enrollment_tag(token: &str, room_id: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let mut mac = HmacSha256::new_from_slice(token.as_bytes()).ok()?;
+    mac.update(ENROLL_TAG_DOMAIN);
+    mac.update(&[0u8]);
+    mac.update(room_id.as_bytes());
+    Some(hex_lower(&mac.finalize().into_bytes()))
+}
+
+/// True when no token is required, or when `presented` is the enrollment tag
+/// for `room_id` under the required token (constant-time compare).
+pub fn enrollment_tag_acceptable(
+    required_token: Option<&str>,
+    room_id: &str,
+    presented_tag: Option<&str>,
+) -> bool {
+    match required_token.and_then(|t| enrollment_tag(t, room_id)) {
+        None => required_token.map_or(true, |t| t.trim().is_empty()),
+        Some(expected) => presented_tag.map_or(false, |got| hex_eq(&expected, got)),
     }
 }
 
@@ -127,15 +163,58 @@ fn hex_eq(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
 
+    const ENROLL_TAG_VECTOR: &str =
+        "10d4ad82eb292b876bdcf1a1b9ab1cae2897cdd5a0f367b1c7110b3696fa4f80";
+
+    #[test]
+    fn enrollment_tag_gate() {
+        let room = "room-abcdefgh";
+        let tag = enrollment_tag("fleet-token-123", room).unwrap();
+        // Shared vector with Android EnrollmentProofTest.
+        assert_eq!(tag, ENROLL_TAG_VECTOR);
+        assert!(enrollment_tag_acceptable(None, room, None));
+        assert!(enrollment_tag_acceptable(Some("  "), room, None));
+        assert!(enrollment_tag_acceptable(
+            Some("fleet-token-123"),
+            room,
+            Some(&tag)
+        ));
+        assert!(!enrollment_tag_acceptable(
+            Some("fleet-token-123"),
+            room,
+            None
+        ));
+        assert!(!enrollment_tag_acceptable(
+            Some("fleet-token-123"),
+            "room-other123",
+            Some(&tag)
+        ));
+        assert!(!enrollment_tag_acceptable(
+            Some("other-token"),
+            room,
+            Some(&tag)
+        ));
+    }
+
     #[test]
     fn room_id_alone_is_not_authorization() {
         assert!(!join_authorized("room-id-long-enough", None, None, None));
-        assert!(!join_authorized("room-id-long-enough", Some(&[0u8; 16]), None, None));
+        assert!(!join_authorized(
+            "room-id-long-enough",
+            Some(&[0u8; 16]),
+            None,
+            None
+        ));
     }
 
     #[test]
     fn psk_authorizes_when_no_enrollment_token_required() {
-        assert!(join_authorized("room-id-long-enough", Some(&[7u8; 32]), None, None));
+        assert!(join_authorized(
+            "room-id-long-enough",
+            Some(&[7u8; 32]),
+            None,
+            None
+        ));
     }
 
     #[test]
@@ -164,9 +243,24 @@ mod tests {
     fn room_secret_proof_round_trips_and_rejects_forgeries() {
         let secret = [9u8; 32];
         let proof = room_secret_proof(&secret, "room-abcd-efgh", "install-1").unwrap();
-        assert!(verify_room_secret_proof(&secret, "room-abcd-efgh", "install-1", &proof));
-        assert!(!verify_room_secret_proof(&secret, "room-abcd-efgh", "other", &proof));
-        assert!(!verify_room_secret_proof(&[8u8; 32], "room-abcd-efgh", "install-1", &proof));
+        assert!(verify_room_secret_proof(
+            &secret,
+            "room-abcd-efgh",
+            "install-1",
+            &proof
+        ));
+        assert!(!verify_room_secret_proof(
+            &secret,
+            "room-abcd-efgh",
+            "other",
+            &proof
+        ));
+        assert!(!verify_room_secret_proof(
+            &[8u8; 32],
+            "room-abcd-efgh",
+            "install-1",
+            &proof
+        ));
     }
 
     #[test]

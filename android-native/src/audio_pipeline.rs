@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-E74JPYJ2CRHF
+use crate::lock_order::LockRecover;
 use log::{error, info, warn};
 /// Audio Pipeline - TX/RX threads that wire the full audio path
 ///
@@ -228,6 +229,10 @@ fn next_stream_epoch() -> u64 {
 static PTT_BUFFER_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Set PTT buffer mode. true = buffer and burst on release. false = live stream.
+/// Absolute native transmit ceiling. Mirrors Android
+/// `TxSafetyPolicy.MAX_MAX_TX_MS` (the largest managed-config max-TX).
+pub const NATIVE_HARD_MAX_TX_MS: u64 = 300_000;
+
 pub fn set_ptt_buffer_mode(buffer: bool) {
     PTT_BUFFER_MODE.store(buffer, Ordering::SeqCst);
     info!("TX: PTT buffer mode = {}", buffer);
@@ -269,8 +274,19 @@ pub fn spawn_tx_thread(
             let mut tx_frame_index: u64 = 0;
             let mut tx_stream_epoch_ms: u64 = 0;
 
-            // Buffer for burst-send mode: accumulates wire frames during PTT
+            // Buffer for burst-send mode: accumulates wire frames during PTT.
+            // Bounded by the max-TX ceiling below (one frame per 20 ms).
             let mut tx_frame_buffer: Vec<Vec<u8>> = Vec::new();
+            // Native max-TX ceiling (D4). The Kotlin PttCoordinator has its
+            // own watchdog, but the fallback pttStart path and a lost release
+            // event bypass it; this guarantees the channel is never keyed
+            // forever regardless of which caller pressed PTT.
+            // Set to the highest value MDM may configure for the Kotlin
+            // watchdog (TxSafetyPolicy.MAX_MAX_TX_MS) so this is a backstop
+            // that never cuts a legitimately configured long transmission.
+            let max_tx = Duration::from_millis(NATIVE_HARD_MAX_TX_MS);
+            let max_buffered_frames = (NATIVE_HARD_MAX_TX_MS / 20) as usize;
+            let mut tx_started_at = std::time::Instant::now();
 
             // Send initial presence beacon so peers register us immediately on connect
             {
@@ -290,7 +306,7 @@ pub fn spawn_tx_thread(
                         ts,
                         &compressed,
                     );
-                    let mut tm = transport.lock().unwrap();
+                    let mut tm = transport.lock_or_recover();
                     let _ = tm.send(&wire);
                     info!("TX: sent initial presence beacon");
                 }
@@ -301,7 +317,7 @@ pub fn spawn_tx_thread(
                     // Not transmitting
                     if was_transmitting {
                         // PTT released: stop recording
-                        let eng = audio.lock().unwrap();
+                        let eng = audio.lock_or_recover();
                         let _ = eng.stop_recording();
                         was_transmitting = false;
                         encoder.reset();
@@ -312,7 +328,12 @@ pub fn spawn_tx_thread(
                             let frame_count = tx_frame_buffer.len();
                             info!("TX: burst-sending {} buffered frames", frame_count);
                             for frame in tx_frame_buffer.drain(..) {
-                                let mut tm = transport.lock().unwrap();
+                                // A stop/disconnect during the flush must not
+                                // block the join for the length of the clip.
+                                if !tx_running.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let mut tm = transport.lock_or_recover();
                                 let _ = tm.send(&frame);
                                 drop(tm);
                                 // Pace at real-time (20ms per frame = 1x playback speed)
@@ -344,7 +365,7 @@ pub fn spawn_tx_thread(
                                 ts,
                                 &compressed,
                             );
-                            let mut tm = transport.lock().unwrap();
+                            let mut tm = transport.lock_or_recover();
                             let _ = tm.send(&wire);
                         }
                     }
@@ -357,7 +378,7 @@ pub fn spawn_tx_thread(
                     // PTT just pressed: start recording
                     // Scope the engine lock to the call: holding it across
                     // the retry sleep stalled RX playout and setRxMuted.
-                    let started = { audio.lock().unwrap().start_recording() };
+                    let started = { audio.lock_or_recover().start_recording() };
                     match started {
                         Ok(()) => {
                             was_transmitting = true;
@@ -365,6 +386,7 @@ pub fn spawn_tx_thread(
                             tx_dead_frames = 0;
                             tx_frame_index = 0;
                             tx_stream_epoch_ms = next_stream_epoch();
+                            tx_started_at = std::time::Instant::now();
                             info!("TX: started recording (PTT pressed)");
                         }
                         Err(e) => {
@@ -388,6 +410,15 @@ pub fn spawn_tx_thread(
                     }
                 }
 
+                if tx_started_at.elapsed() >= max_tx {
+                    warn!(
+                        "TX: max transmit time ({} ms) reached; auto-releasing PTT",
+                        max_tx.as_millis()
+                    );
+                    ptt_pressed.store(false, Ordering::SeqCst);
+                    continue;
+                }
+
                 // Read one full frame from the mic — accumulate partial reads.
                 //
                 // The previous version threw away the buffer on a short read,
@@ -405,7 +436,7 @@ pub fn spawn_tx_thread(
                     // Take the recorder handle under the engine lock, then
                     // do the blocking AudioRecord.read without it, so a mic
                     // HAL stall cannot hold up RX playout or PTT release.
-                    let recorder = { audio.lock().unwrap().recorder_handle() };
+                    let recorder = { audio.lock_or_recover().recorder_handle() };
                     let n = match recorder {
                         Some(rec) => match rec.read(&mut pcm_buffer[filled..CODEC_FRAME_SIZE]) {
                             Ok(n) => n,
@@ -532,10 +563,12 @@ pub fn spawn_tx_thread(
 
                 if PTT_BUFFER_MODE.load(Ordering::SeqCst) {
                     // Buffer mode: accumulate frames, burst-send on PTT release
-                    tx_frame_buffer.push(wire_data);
+                    if tx_frame_buffer.len() < max_buffered_frames {
+                        tx_frame_buffer.push(wire_data);
+                    }
                 } else {
                     // Live mode: send immediately frame-by-frame
-                    let mut tm = transport.lock().unwrap();
+                    let mut tm = transport.lock_or_recover();
                     if let Err(e) = tm.send(&wire_data) {
                         let n = TX_FAILURE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                         if n == 1 || n % 100 == 0 {
@@ -553,7 +586,7 @@ pub fn spawn_tx_thread(
 
             // Cleanup
             if was_transmitting {
-                let eng = audio.lock().unwrap();
+                let eng = audio.lock_or_recover();
                 let _ = eng.stop_recording();
             }
             info!("TX thread stopped");
@@ -777,6 +810,8 @@ impl SenderDecodeState {
 pub struct RxSharedState {
     sender_states: HashMap<String, SenderDecodeState>,
     playout_queue: VecDeque<Vec<i16>>,
+    /// Replay guard for old authentic audio (CRYPTO-001), all RX paths.
+    freshness: sassytalkie_core::wire::AudioFreshness,
 }
 
 /// Cap playout backlog at ~1 s. Beyond that, drop oldest frames to stay near
@@ -801,6 +836,7 @@ impl RxSharedState {
         Self {
             sender_states: HashMap::new(),
             playout_queue: VecDeque::new(),
+            freshness: sassytalkie_core::wire::AudioFreshness::new(),
         }
     }
 
@@ -922,9 +958,19 @@ pub fn process_incoming_wire_frame(
     if compressed.is_empty() {
         return;
     }
+    // Old authentic audio replayed after the AEAD window rolled over or
+    // after a restart must not play as live (CRYPTO-001).
+    if timestamp != 0
+        && !rx_shared
+            .lock_or_recover()
+            .freshness
+            .accept(sender_id, timestamp, now_wall_ms())
+    {
+        return;
+    }
 
     if subchannel != my_subchannel {
-        let mut reg = user_registry.lock().unwrap();
+        let mut reg = user_registry.lock_or_recover();
         reg.register_user(sender_id, device_name);
         return;
     }
@@ -936,20 +982,20 @@ pub fn process_incoming_wire_frame(
     }
 
     {
-        let mut reg = user_registry.lock().unwrap();
+        let mut reg = user_registry.lock_or_recover();
         reg.register_user(sender_id, device_name);
     }
     {
-        let reg = user_registry.lock().unwrap();
+        let reg = user_registry.lock_or_recover();
         let is_fav = reg.is_favorite(sender_id);
         let is_muted = reg.is_muted(sender_id);
-        let mut cache = audio_cache.lock().unwrap();
+        let mut cache = audio_cache.lock_or_recover();
         cache.update_user_info(sender_id, device_name, is_fav, is_muted);
     }
 
     let decoded = {
-        let mut rx = rx_shared.lock().unwrap();
-        let mut cache = audio_cache.lock().unwrap();
+        let mut rx = rx_shared.lock_or_recover();
+        let mut cache = audio_cache.lock_or_recover();
         let frames = rx.ingest_wire_frame(
             &mut cache,
             sender_id,
@@ -964,7 +1010,7 @@ pub fn process_incoming_wire_frame(
     };
 
     if invoke_transcription {
-        let reg = user_registry.lock().unwrap();
+        let reg = user_registry.lock_or_recover();
         let is_favorite = reg.is_favorite(sender_id);
         let is_muted = reg.is_muted(sender_id);
         for (_epoch, _seq, _ts, pcm) in decoded {
@@ -1016,7 +1062,7 @@ pub fn spawn_rx_thread(
                 // otherwise keeps this loop alive and blocks disconnect in join().
                 while rx_running.load(Ordering::SeqCst) {
                     let (wifi_n, cell_n) = {
-                        let mut tm = transport.lock().unwrap();
+                        let mut tm = transport.lock_or_recover();
                         let w = tm.poll_wifi_into(&mut recv_buffer).unwrap_or(0);
                         let c = tm.poll_cellular_into(&mut cell_buffer).unwrap_or(0);
                         (w, c)
@@ -1073,8 +1119,8 @@ pub fn spawn_rx_thread(
                 }
 
                 let commits = {
-                    let mut rx = rx_shared.lock().unwrap();
-                    let mut cache = audio_cache.lock().unwrap();
+                    let mut rx = rx_shared.lock_or_recover();
+                    let mut cache = audio_cache.lock_or_recover();
                     rx.drain_decode_timers(&mut cache);
                     cache.tick();
                     let commits = cache.take_newly_committed_ids();
@@ -1083,20 +1129,20 @@ pub fn spawn_rx_thread(
                 };
                 dispatch_committed_utterances(&commits);
 
-                if let Some(samples) = rx_shared.lock().unwrap().pop_playout() {
+                if let Some(samples) = rx_shared.lock_or_recover().pop_playout() {
                     pacer.wait_before_write();
                     if !playback_started {
-                        let eng = audio.lock().unwrap();
+                        let eng = audio.lock_or_recover();
                         let _ = eng.start_playing();
                         playback_started = true;
                         RX_PLAYBACK_ACTIVE.store(true, Ordering::Relaxed);
                     }
-                    let eng = audio.lock().unwrap();
+                    let eng = audio.lock_or_recover();
                     let _ = eng.write_audio(&samples);
                     last_write_at = Some(Instant::now());
                 }
 
-                let playout_empty = rx_shared.lock().unwrap().playout_pending() == 0;
+                let playout_empty = rx_shared.lock_or_recover().playout_pending() == 0;
                 if !received_any && playout_empty {
                     // Idle burst-end: release AudioTrack + comm-mode so the
                     // phone-line-busy signal doesn't persist between bursts.
@@ -1104,7 +1150,7 @@ pub fn spawn_rx_thread(
                     if playback_started {
                         if let Some(last) = last_write_at {
                             if last.elapsed() >= RX_STAY_HOT {
-                                let eng = audio.lock().unwrap();
+                                let eng = audio.lock_or_recover();
                                 let _ = eng.stop_playing();
                                 playback_started = false;
                                 last_write_at = None;
@@ -1120,7 +1166,7 @@ pub fn spawn_rx_thread(
             }
 
             if playback_started {
-                let eng = audio.lock().unwrap();
+                let eng = audio.lock_or_recover();
                 let _ = eng.stop_playing();
             }
             RX_PLAYBACK_ACTIVE.store(false, Ordering::Relaxed);

@@ -105,6 +105,55 @@ pub fn chain_matches_pins(certs: &[&[u8]]) -> bool {
     pin_match(&refs, SPKI_PINS_SHA256_B64)
 }
 
+fn spki_pin(spki_der: &[u8]) -> String {
+    base64::engine::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        Sha256::digest(spki_der),
+    )
+}
+
+/// True when the leaf validates to a webpki root through a path whose
+/// end-entity, intermediates or anchor carries a pinned SPKI.
+fn verified_path_matches_pins(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    now: UnixTime,
+) -> bool {
+    let ee = match webpki::EndEntityCert::try_from(end_entity) {
+        Ok(ee) => ee,
+        Err(_) => return false,
+    };
+    let algs = rustls::crypto::ring::default_provider()
+        .signature_verification_algorithms
+        .all;
+    let pin_check = |path: &webpki::VerifiedPath<'_>| -> Result<(), webpki::Error> {
+        let mut on_path: Vec<String> = path
+            .intermediate_certificates()
+            .map(|c| spki_pin(c.subject_public_key_info().as_ref()))
+            .collect();
+        on_path.push(spki_pin(webpki::spki_for_anchor(path.anchor()).as_ref()));
+        if let Some(leaf) = spki_sha256_b64(end_entity.as_ref()) {
+            on_path.push(leaf);
+        }
+        let refs: Vec<&str> = on_path.iter().map(|s| s.as_str()).collect();
+        if pin_match(&refs, SPKI_PINS_SHA256_B64) {
+            Ok(())
+        } else {
+            Err(webpki::Error::UnknownIssuer)
+        }
+    };
+    ee.verify_for_usage(
+        algs,
+        webpki_roots::TLS_SERVER_ROOTS,
+        intermediates,
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        Some(&pin_check),
+    )
+    .is_ok()
+}
+
 #[derive(Debug)]
 struct PinningVerifier {
     inner: Arc<WebPkiServerVerifier>,
@@ -130,12 +179,14 @@ impl ServerCertVerifier for PinningVerifier {
         if !self.pinning {
             return Ok(ServerCertVerified::assertion());
         }
-        let mut ders: Vec<&[u8]> = Vec::with_capacity(1 + intermediates.len());
-        ders.push(end_entity.as_ref());
-        for c in intermediates {
-            ders.push(c.as_ref());
-        }
-        if chain_matches_pins(&ders) {
+        // Pin against the VALIDATED path, not whatever certs the server sent.
+        // Hashing every presented cert let an attacker with any publicly
+        // trusted cert append the (public) pinned intermediate as an unused
+        // extra and pass. webpki's path builder calls `pin_check` on each
+        // candidate path and keeps searching when it rejects one, so this
+        // accepts only if some valid path to a public root runs through a
+        // pinned key.
+        if verified_path_matches_pins(end_entity, intermediates, now) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General("tls pin mismatch (fail-closed)".into()))

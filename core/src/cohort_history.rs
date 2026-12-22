@@ -26,7 +26,9 @@ impl CohortRole {
     fn max_with(self, other: &CohortRole) -> CohortRole {
         match (self, other) {
             (CohortRole::Both, _) | (_, CohortRole::Both) => CohortRole::Both,
-            (CohortRole::Hosted, CohortRole::Joined) | (CohortRole::Joined, CohortRole::Hosted) => CohortRole::Both,
+            (CohortRole::Hosted, CohortRole::Joined) | (CohortRole::Joined, CohortRole::Hosted) => {
+                CohortRole::Both
+            }
             (CohortRole::Hosted, _) => CohortRole::Hosted,
             (CohortRole::Joined, _) => CohortRole::Joined,
         }
@@ -59,7 +61,10 @@ pub struct CohortHistory {
 
 impl CohortHistory {
     pub fn new(cap: usize) -> Self {
-        Self { records: Vec::new(), cap: cap.max(1) }
+        Self {
+            records: Vec::new(),
+            cap: cap.max(1),
+        }
     }
 
     /// Load from a previously-serialized blob. Tolerates malformed/empty input
@@ -67,7 +72,10 @@ impl CohortHistory {
     /// file should not break the app launch.
     pub fn load_from_json(json: &str, cap: usize) -> Self {
         let records: Vec<CohortRecord> = serde_json::from_str(json).unwrap_or_default();
-        let mut h = Self { records, cap: cap.max(1) };
+        let mut h = Self {
+            records,
+            cap: cap.max(1),
+        };
         h.sort_by_recency();
         h.enforce_cap();
         h
@@ -129,7 +137,10 @@ impl CohortHistory {
                 created_at: now,
                 last_joined_at: now,
             });
-            info!("CohortHistory: new Hosted record {} ({})", resolved, group_name);
+            info!(
+                "CohortHistory: new Hosted record {} ({})",
+                resolved, group_name
+            );
         }
         self.sort_by_recency();
         self.enforce_cap();
@@ -150,9 +161,7 @@ impl CohortHistory {
         session_id: &str,
         now: u64,
     ) -> String {
-        let incoming = cohort_id
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        let incoming = cohort_id.filter(|s| !s.is_empty()).map(|s| s.to_string());
 
         if let Some(ref cid) = incoming {
             let orphan_idx = self.records.iter().position(|r| {
@@ -160,8 +169,8 @@ impl CohortHistory {
                 // last_joined_at (now < last_joined_at, from clock skew / imported /
                 // hostile timestamps) must NOT count as inside the window — using
                 // saturating_sub here would yield 0 and falsely merge the orphan.
-                let within = r.last_joined_at <= now
-                    && now - r.last_joined_at <= ORPHAN_MERGE_WINDOW_SECS;
+                let within =
+                    r.last_joined_at <= now && now - r.last_joined_at <= ORPHAN_MERGE_WINDOW_SECS;
                 r.cohort_id != *cid
                     && r.channel == channel
                     && r.group_name == group_name
@@ -169,8 +178,10 @@ impl CohortHistory {
                     && within
             });
             if let Some(idx) = orphan_idx {
-                info!("CohortHistory: orphan-merging {} → {}",
-                    self.records[idx].cohort_id, cid);
+                info!(
+                    "CohortHistory: orphan-merging {} → {}",
+                    self.records[idx].cohort_id, cid
+                );
                 self.records.remove(idx);
             }
         }
@@ -199,7 +210,10 @@ impl CohortHistory {
                 created_at: now,
                 last_joined_at: now,
             });
-            info!("CohortHistory: new Joined record {} ({})", resolved, group_name);
+            info!(
+                "CohortHistory: new Joined record {} ({})",
+                resolved, group_name
+            );
         }
         self.sort_by_recency();
         self.enforce_cap();
@@ -207,7 +221,11 @@ impl CohortHistory {
     }
 
     /// Replace the participant snapshot for a cohort. No-op if cohort_id is unknown.
-    pub fn snapshot_participants(&mut self, cohort_id: &str, participants: Vec<ParticipantSnapshot>) {
+    pub fn snapshot_participants(
+        &mut self,
+        cohort_id: &str,
+        participants: Vec<ParticipantSnapshot>,
+    ) {
         if let Some(rec) = self.records.iter_mut().find(|r| r.cohort_id == cohort_id) {
             rec.last_participants = participants;
         }
@@ -233,7 +251,8 @@ impl CohortHistory {
     }
 
     fn sort_by_recency(&mut self) {
-        self.records.sort_by(|a, b| b.last_joined_at.cmp(&a.last_joined_at));
+        self.records
+            .sort_by(|a, b| b.last_joined_at.cmp(&a.last_joined_at));
     }
 
     fn enforce_cap(&mut self) {
@@ -329,8 +348,14 @@ mod tests {
     fn test_orphan_merge_within_window() {
         let mut h = CohortHistory::new(50);
         h.upsert_joiner(1, "Alpha", Some("c-local"), "Host", "sid-a", 1000);
-        let result = h.upsert_joiner(1, "Alpha", Some("c-real"), "Host", "sid-b",
-                                     1000 + 29 * 24 * 3600);
+        let result = h.upsert_joiner(
+            1,
+            "Alpha",
+            Some("c-real"),
+            "Host",
+            "sid-b",
+            1000 + 29 * 24 * 3600,
+        );
         assert_eq!(result, "c-real", "must adopt incoming cohort_id");
         assert!(h.find("c-local").is_none(), "orphan must be merged away");
         let merged = h.find("c-real").unwrap();
@@ -341,8 +366,14 @@ mod tests {
     fn test_orphan_merge_skipped_outside_window() {
         let mut h = CohortHistory::new(50);
         h.upsert_joiner(1, "Alpha", Some("c-local"), "Host", "sid-a", 1000);
-        h.upsert_joiner(1, "Alpha", Some("c-real"), "Host", "sid-b",
-                        1000 + 31 * 24 * 3600);
+        h.upsert_joiner(
+            1,
+            "Alpha",
+            Some("c-real"),
+            "Host",
+            "sid-b",
+            1000 + 31 * 24 * 3600,
+        );
         assert!(h.find("c-local").is_some(), "stale orphan stays");
         assert!(h.find("c-real").is_some(), "new record added separately");
     }
@@ -352,12 +383,22 @@ mod tests {
         let mut h = CohortHistory::new(50);
         h.upsert_host(1, "Alpha", None, "session-uuid-here", 1000);
         h.upsert_joiner(2, "Beta", Some("c-2"), "HostDev", "session-uuid-2", 1001);
-        h.snapshot_participants("c-2", vec![
-            ParticipantSnapshot { id: "abcd1234".into(), name: "Alice".into() }
-        ]);
+        h.snapshot_participants(
+            "c-2",
+            vec![ParticipantSnapshot {
+                id: "abcd1234".into(),
+                name: "Alice".into(),
+            }],
+        );
         let json = h.to_json();
-        assert!(!json.contains("\"key\""), "history JSON must not contain a key field");
+        assert!(
+            !json.contains("\"key\""),
+            "history JSON must not contain a key field"
+        );
         let re = regex::Regex::new(r"[A-Za-z0-9+/]{43}=").unwrap();
-        assert!(!re.is_match(&json), "history JSON contains 32-byte base64 — possible key leak");
+        assert!(
+            !re.is_match(&json),
+            "history JSON contains 32-byte base64 — possible key leak"
+        );
     }
 }

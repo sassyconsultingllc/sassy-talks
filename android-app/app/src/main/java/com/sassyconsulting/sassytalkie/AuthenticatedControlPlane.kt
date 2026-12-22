@@ -131,7 +131,12 @@ internal class AuthenticatedControlCodec(
         ) return null
 
         val age = clockMs() - issuedAtMs
-        if (age > MAX_AGE_MS || age < -MAX_FUTURE_SKEW_MS) return null
+        if (!withinFreshness(decoded.opcode, age)) {
+            // Counted (not only logged) so Diagnostics can show that a peer's
+            // clock is off instead of the frame vanishing silently.
+            clockSkewRejections.incrementAndGet()
+            return null
+        }
         if (!replay.accept(sender, senderEpoch, sequence)) return null
         return VerifiedControl(sender, senderEpoch, sequence, issuedAtMs, inner)
     }
@@ -154,6 +159,29 @@ internal class AuthenticatedControlCodec(
         private const val MAX_INNER_BYTES = 8 * 1024
         private const val MAX_AGE_MS = 2 * 60 * 1000L
         private const val MAX_FUTURE_SKEW_MS = 30 * 1000L
+
+        // A distress beacon from a phone whose clock drifted (BT-only field
+        // use, no NITZ, airplane mode) must still reach its peers
+        // (ANDROID-CORE-026). The per-(sender, epoch) replay window already
+        // stops in-process replays; these bounds only cap replays across a
+        // receiver restart, and match PttCoordinator's own emergency bounds.
+        // OP_EMERGENCY_CLEAR gets the same window, or a phone whose SOS got
+        // through on it could never stand down. An old clear replayed into a
+        // newer incident is still refused: receivers drop a clear older than
+        // the incident's latest beacon (both on the sender's own clock).
+        private const val EMERGENCY_MAX_AGE_MS = 24 * 60 * 60 * 1000L
+        private const val EMERGENCY_MAX_FUTURE_SKEW_MS = 60 * 60 * 1000L
+
+        /** Control frames dropped because the sender's clock was out of bounds. */
+        val clockSkewRejections = AtomicLong(0)
+
+        internal fun withinFreshness(opcode: Byte, ageMs: Long): Boolean {
+            val raise = opcode == ControlFrame.OP_EMERGENCY || opcode == ControlFrame.OP_MANDOWN ||
+                opcode == ControlFrame.OP_EMERGENCY_CLEAR
+            val maxAge = if (raise) EMERGENCY_MAX_AGE_MS else MAX_AGE_MS
+            val maxFuture = if (raise) EMERGENCY_MAX_FUTURE_SKEW_MS else MAX_FUTURE_SKEW_MS
+            return ageMs <= maxAge && ageMs >= -maxFuture
+        }
         private const val MIN_BODY_BYTES = 4 + 1 + ROOM_BINDING_BYTES + 1 + 1 + 8 + 8 + 8 + 2
     }
 }

@@ -11,6 +11,25 @@ import org.junit.Test
 
 class EnrollmentProofTest {
     @Test
+    fun `enrollment tag matches the core test vector and gates by room and token`() {
+        val room = "room-abcdefgh"
+        val tag = EnrollmentProof.enrollmentTag("fleet-token-123", room)
+        // Same vector as core/src/enrollment.rs (ENROLL_TAG_VECTOR).
+        org.junit.Assert.assertEquals(
+            "10d4ad82eb292b876bdcf1a1b9ab1cae2897cdd5a0f367b1c7110b3696fa4f80",
+            tag,
+        )
+        assertTrue(EnrollmentProof.enrollmentTagAcceptable(null, room, null))
+        assertTrue(EnrollmentProof.enrollmentTagAcceptable("fleet-token-123", room, tag))
+        assertFalse(EnrollmentProof.enrollmentTagAcceptable("fleet-token-123", room, null))
+        assertFalse(EnrollmentProof.enrollmentTagAcceptable("fleet-token-123", room, ""))
+        assertFalse(EnrollmentProof.enrollmentTagAcceptable("fleet-token-123", "room-other123", tag))
+        assertFalse(EnrollmentProof.enrollmentTagAcceptable("other-token", room, tag))
+        // The old call site passed the required token as the presented one.
+        assertFalse(EnrollmentProof.enrollmentTagAcceptable("fleet-token-123", room, "fleet-token-123"))
+    }
+
+    @Test
     fun `room id alone is not authorization`() {
         assertFalse(EnrollmentProof.joinAuthorized("room-id-long-enough", null, null, null))
         assertFalse(EnrollmentProof.joinAuthorized("room-id-long-enough", ByteArray(16), null, null))

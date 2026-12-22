@@ -31,6 +31,21 @@ export interface AppStatus {
   channel_busy: boolean;
   /** Why our transmission ended on its own (preempted / time limit). */
   tx_notice: string | null;
+  /** Teammates in SOS / man-down until their raiser clears it. */
+  peer_emergencies: PeerEmergency[];
+}
+
+export interface PeerEmergency {
+  sender: string;
+  raised_by: string;
+  kind: string;
+  timestamp_ms: number;
+  lat: number | null;
+  lon: number | null;
+  note: string | null;
+  /** False when the beacon arrived unsealed (sender identity not verified). */
+  sealed: boolean;
+  last_beacon_ms: number;
 }
 
 export interface DeviceInfo {

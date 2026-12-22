@@ -11,6 +11,8 @@
 import Foundation
 import SwiftUI
 import Combine
+import UserNotifications
+import UIKit
 
 /// View model for SassyTalkie app
 class SassyTalkieViewModel: ObservableObject {
@@ -35,6 +37,10 @@ class SassyTalkieViewModel: ObservableObject {
     @Published var showingPaywall: Bool = false
     @Published var pttRejectText: String? = nil
     @Published var trialWarning: String? = nil
+    /// Active peer SOS / man-down incidents from Rust (DESKTOP-IOS-043).
+    @Published var peerEmergencies: [PeerEmergencyInfo] = []
+    /// Senders already alerted for, so a 5 s beacon does not re-notify.
+    private var alertedEmergencies = Set<String>()
 
     /// Until when a transient message (pairing result, invite error, wake)
     /// owns the status line. The 100 ms state poll used to overwrite every
@@ -84,9 +90,17 @@ class SassyTalkieViewModel: ObservableObject {
     /// pairing is genuinely cross-platform. Returns the channel (1-8) on success,
     /// 0 on a malformed/expired QR. After success, audio is AES-256-GCM encrypted
     /// both ways and an Android peer on that channel can hear this device.
+    /// Relaunch restore of a session this device already accepted.
     @discardableResult
-    func importSessionQR(_ json: String) -> Int {
-        let ch = json.withCString { Int(sassytalkie_import_session_qr($0)) }
+    func restoreSessionQR(_ json: String) -> Int {
+        importSessionQR(json, restored: true)
+    }
+
+    @discardableResult
+    func importSessionQR(_ json: String, restored: Bool = false) -> Int {
+        let ch = json.withCString {
+            Int(restored ? sassytalkie_restore_session_qr($0) : sassytalkie_import_session_qr($0))
+        }
         if ch > 0 {
             KeychainStore.saveSessionQR(json)
             DispatchQueue.main.async {
@@ -291,7 +305,7 @@ class SassyTalkieViewModel: ObservableObject {
             }
             if ManagedConfig.forceSessionWipe {
                 wipeSession(source: "managed_restriction")
-            } else if let stored = KeychainStore.loadSessionQR(), importSessionQR(stored) > 0 {
+            } else if let stored = KeychainStore.loadSessionQR(), restoreSessionQR(stored) > 0 {
                 print("Restored session from Keychain")
             }
         } else {
@@ -437,6 +451,7 @@ class SassyTalkieViewModel: ObservableObject {
     /// Runs on the main thread (timer). Reads state and applies it in the same
     /// turn: the old async hop could apply a pre-press snapshot after a press.
     private func updateState() {
+        pollPeerEmergencies()
         let state = sassytalkie_get_state()
         isPaired = sassytalkie_is_paired()
         if TrialStore.shouldWarn(entitled: isEntitled) {
@@ -503,3 +518,68 @@ class SassyTalkieViewModel: ObservableObject {
         }
     }
 }
+
+// MARK: - Peer emergencies
+
+struct PeerEmergencyInfo: Decodable, Identifiable, Equatable {
+    let sender: String
+    /// Authenticated sender id: the incident's identity (names can repeat).
+    let raised_by: String
+    let kind: String
+    let timestamp_ms: UInt64
+    let lat: Double?
+    let lon: Double?
+    let note: String?
+    let sealed: Bool
+    var id: String { raised_by }
+
+    var title: String { kind == "mandown" ? "MAN DOWN: \(sender)" : "SOS: \(sender)" }
+
+    var detail: String {
+        var parts: [String] = []
+        if let lat = lat, let lon = lon {
+            parts.append(String(format: "%.5f, %.5f", lat, lon))
+        }
+        if let note = note, !note.isEmpty { parts.append(note) }
+        if !sealed { parts.append("sender not verified") }
+        return parts.joined(separator: " - ")
+    }
+}
+
+extension SassyTalkieViewModel {
+    /// Called from the state timer on the main thread.
+    func pollPeerEmergencies() {
+        guard let c = sassytalkie_peer_emergencies_json() else { return }
+        defer { sassytalkie_free_string(c) }
+        guard let data = String(cString: c).data(using: .utf8),
+              let list = try? JSONDecoder().decode([PeerEmergencyInfo].self, from: data)
+        else { return }
+        if list != peerEmergencies { peerEmergencies = list }
+
+        let active = Set(list.map { $0.raised_by })
+        for e in list where !alertedEmergencies.contains(e.raised_by) {
+            alertedEmergencies.insert(e.raised_by)
+            raiseEmergencyAlert(e)
+        }
+        for gone in alertedEmergencies.subtracting(active) {
+            alertedEmergencies.remove(gone)
+            UNUserNotificationCenter.current().removeDeliveredNotifications(
+                withIdentifiers: ["peer-emergency-\(gone)"])
+        }
+    }
+
+    private func raiseEmergencyAlert(_ e: PeerEmergencyInfo) {
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        let content = UNMutableNotificationContent()
+        content.title = e.title
+        content.body = e.detail.isEmpty ? "A teammate needs help. Open SassyTalk." : e.detail
+        content.sound = .default
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
+        let req = UNNotificationRequest(
+            identifier: "peer-emergency-\(e.raised_by)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+}
+

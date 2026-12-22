@@ -151,3 +151,43 @@ mod tests {
         assert!(LockLevel::UserRegistry < LockLevel::Audio);
     }
 }
+
+/// Poison-tolerant locking for every native mutex (NATIVE-002).
+///
+/// The crate builds with `panic = "abort"`, so a `lock().unwrap()` on a
+/// poisoned mutex takes the whole app down, emergency beacon included. A
+/// poisoned guard still holds consistent-enough state for a walkie-talkie
+/// (counters, buffers, handles), so recover it and keep the radio up.
+pub trait LockRecover<T: ?Sized> {
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> LockRecover<T> for std::sync::Mutex<T> {
+    #[inline]
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovered a poisoned mutex");
+            poisoned.into_inner()
+        })
+    }
+}
+
+#[cfg(test)]
+mod recover_tests {
+    use super::LockRecover;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn poisoned_mutex_is_recovered() {
+        let m = Arc::new(Mutex::new(7u32));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("poison it");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        *m.lock_or_recover() += 1;
+        assert_eq!(*m.lock_or_recover(), 8);
+    }
+}

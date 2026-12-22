@@ -17,6 +17,31 @@ import org.json.JSONObject
 object DiagnosticsCollector {
 
     private val ROOM_FIELD = Regex("\"room\":\"([^\"]*)\"")
+    private val ROOM_ID_FIELDS = Regex("\"(room|session_id|room_id)\"(\\s*):(\\s*)\"([^\"]*)\"")
+
+    /** First 8 characters of a relay room id: identifies, cannot join. */
+    fun roomPrefix(id: String?): String = id.orEmpty().take(8)
+
+    /**
+     * Whether the native relay room (redacted: a prefix, possibly ending in an
+     * ellipsis) belongs to [sessionId]. null when either side is unknown.
+     */
+    fun roomsMatch(sessionId: String?, redactedCellRoom: String): Boolean? {
+        val shown = redactedCellRoom.removeSuffix("\u2026")
+        if (sessionId.isNullOrEmpty() || shown.isEmpty()) return null
+        return sessionId.startsWith(shown)
+    }
+
+    /**
+     * Redacts every room/session id in a JSON blob destined for the
+     * user-shareable dump (ANDROID-UI-004). The full id is the relay join
+     * capability; the dump is labelled safe to paste into support threads.
+     */
+    fun redactRoomIds(json: String): String =
+        ROOM_ID_FIELDS.replace(json) { m ->
+            val (key, s1, s2, value) = m.destructured
+            "\"$key\"$s1:$s2\"${roomPrefix(value)}\""
+        }
 
     /**
      * A diagnostics snapshot as it may be written to logcat. The room id is
@@ -58,7 +83,10 @@ object DiagnosticsCollector {
     fun pushLiveTelemetry(walkieService: WalkieService?) {
         if (!SassyTalkNative.isInitialized()) return
         try {
-            val sessionRoom = SassyTalkNative.getSessionId().orEmpty()
+            // Native cellular stats carry only a redacted room prefix; match it
+            // against the full session id and display prefixes on both sides.
+            val sessionId = SassyTalkNative.getSessionId()
+            val sessionRoom = roomPrefix(sessionId)
             val cell = parseCellularStats(SassyTalkNative.cellularGetStats())
             val kotlinWs = walkieService?.pttCoordinator?.cellularClient?.isConnected() == true
             val nativeLive = try { SassyTalkNative.hasLiveAudioPath() } catch (_: Throwable) { false }
@@ -66,8 +94,7 @@ object DiagnosticsCollector {
             val peers = walkieService?.pttCoordinator?.peerIds?.value?.size ?: 0
             val users = try { SassyTalkNative.getUsers().size } catch (_: Throwable) { 0 }
             val channel = try { SassyTalkNative.getChannel() } catch (_: Throwable) { 0 }
-            val roomMatch = sessionRoom.isEmpty() || cell.room.isEmpty() ||
-                sessionRoom == cell.room
+            val roomMatch = roomsMatch(sessionId, cell.room) != false
             val jitterFrames = try {
                 SassyTalkNative.getJitterPrebufferFrames()
             } catch (_: Throwable) { 0 }
@@ -90,7 +117,7 @@ object DiagnosticsCollector {
             } catch (_: Throwable) { /* native not ready or older core */ }
 
             AudioTelemetry.updateRelay(
-                relayRoom = sessionRoom.ifEmpty { cell.room },
+                relayRoom = sessionRoom.ifEmpty { roomPrefix(cell.room) },
                 cellularState = cell.state,
                 wsRelayConnected = wsOk,
                 sent = cell.sent,
@@ -116,7 +143,8 @@ object DiagnosticsCollector {
         fun line(k: String, v: Any?) { sb.append(String.format("%-22s : %s%n", k, v)) }
 
         val prefs = context.getSharedPreferences("sassy_settings", Context.MODE_PRIVATE)
-        val sessionRoom = try { SassyTalkNative.getSessionId() } catch (_: Throwable) { null }
+        val sessionId = try { SassyTalkNative.getSessionId() } catch (_: Throwable) { null }
+        val sessionRoom = sessionId?.let(::roomPrefix)
         val cell = parseCellularStats(
             try { SassyTalkNative.cellularGetStats() } catch (_: Throwable) { "{}" },
         )
@@ -142,17 +170,21 @@ object DiagnosticsCollector {
 
         line("---", "--- Relay room ---")
         line("session_id", sessionRoom ?: "(none)")
-        line("cellular room", cell.room.ifEmpty { "(none)" })
-        line("room match", when {
-            sessionRoom.isNullOrEmpty() || cell.room.isEmpty() -> "n/a"
-            sessionRoom == cell.room -> "YES"
-            else -> "NO — audio may be on wrong room"
+        line("cellular room", roomPrefix(cell.room).ifEmpty { "(none)" })
+        line("room match", when (roomsMatch(sessionId, cell.room)) {
+            null -> "n/a"
+            true -> "YES"
+            false -> "NO — audio may be on wrong room"
         })
         line("cellular state", cell.state.ifEmpty { "?" })
         line("WS connected", wsOk)
         line("sent / received", "${cell.sent} / ${cell.received}")
         line("in / out queue", "${cell.inboundQueue} / ${cell.outboundQueue}")
         line("dropped packets", cell.dropped)
+        line(
+            "ctrl clock drops",
+            com.sassyconsulting.sassytalkie.AuthenticatedControlCodec.clockSkewRejections.get(),
+        )
         line("ws send drops", try { CellularWebSocketClient.cumulativeSendDrops } catch (_: Throwable) { 0 })
         line("jitter prebuffer", try { SassyTalkNative.getJitterPrebufferFrames() } catch (_: Throwable) { "?" })
         line("jitter adaptive", run {
@@ -180,7 +212,7 @@ object DiagnosticsCollector {
         line("users in registry", try { SassyTalkNative.getUsers().size } catch (_: Throwable) { 0 })
 
         line("---", "--- Session JSON ---")
-        sb.append(prettyJson(try { SassyTalkNative.getSessionStatus() } catch (_: Throwable) { null }))
+        sb.append(redactRoomIds(prettyJson(try { SassyTalkNative.getSessionStatus() } catch (_: Throwable) { null })))
             .append('\n')
 
         line("---", "--- Cache ---")
@@ -188,7 +220,7 @@ object DiagnosticsCollector {
             .append('\n')
 
         line("---", "--- Cellular stats JSON ---")
-        sb.append(prettyJson(try { SassyTalkNative.cellularGetStats() } catch (_: Throwable) { null }))
+        sb.append(redactRoomIds(prettyJson(try { SassyTalkNative.cellularGetStats() } catch (_: Throwable) { null })))
             .append('\n')
 
         return sb.toString()

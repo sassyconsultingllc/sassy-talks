@@ -131,7 +131,7 @@ describe("invite landing page direct-to-room flow", () => {
     // Let the HEAD promise settle.
     await Promise.resolve();
     await Promise.resolve();
-    expect(els.warn.textContent).toContain("expired or was already used");
+    expect(els.warn.textContent).toContain("no longer available");
     expect(els.open.getAttribute("aria-disabled")).toBe("true");
     expect(location.href).toContain("https://relay.sassyconsultingllc.com/v/");
   });

@@ -71,13 +71,16 @@ export async function verifyCapabilityIdentity(token, roomId, secret) {
 
   // Accept a signature from any active key. Loop over all candidates without
   // short-circuiting so verification time doesn't reveal which key matched.
-  let ok = false;
-  for (const s of secrets) {
-    const expected = await hmacSha256Hex(`${roomId}.${expSec}`, s);
-    if (timingSafeEqualHex(sig, expected)) ok = true;
+  // keyIndex records which active key matched (0 = current AUTH_SECRET) so a
+  // live socket can be tied to its signing key and cut off once that key
+  // leaves the active set (see PttRoom sweep).
+  let keyIndex = -1;
+  for (let i = 0; i < secrets.length; i++) {
+    const expected = await hmacSha256Hex(`${roomId}.${expSec}`, secrets[i]);
+    if (timingSafeEqualHex(sig, expected) && keyIndex < 0) keyIndex = i;
   }
-  return ok
-    ? { error: null, version: 1, peer: null, authClass: "legacy", expSec }
+  return keyIndex >= 0
+    ? { error: null, version: 1, peer: null, authClass: "legacy", expSec, keyIndex }
     : identityError("Invalid token signature");
 }
 
@@ -97,13 +100,13 @@ async function verifyV2Token(token, roomId, secrets) {
   }
 
   const canonical = tokenV2Canonical(roomId, expSec, peer, authClass);
-  let ok = false;
-  for (const secret of secrets) {
-    const expected = await hmacSha256Hex(canonical, secret);
-    if (timingSafeEqualHex(sig, expected)) ok = true;
+  let keyIndex = -1;
+  for (let i = 0; i < secrets.length; i++) {
+    const expected = await hmacSha256Hex(canonical, secrets[i]);
+    if (timingSafeEqualHex(sig, expected) && keyIndex < 0) keyIndex = i;
   }
-  return ok
-    ? { error: null, version: 2, peer, authClass, expSec }
+  return keyIndex >= 0
+    ? { error: null, version: 2, peer, authClass, expSec, keyIndex }
     : identityError("Invalid token signature");
 }
 
@@ -227,6 +230,16 @@ export async function hmacSha256Hex(data, secret) {
   return hex;
 }
 
+/**
+ * Non-secret identifier for a signing key: a truncated HMAC of a fixed label.
+ * Lets a Durable Object remember which key admitted a socket without storing
+ * the token or the key, and later check that key is still active.
+ */
+export async function keyIdFor(secret) {
+  if (!secret) return "";
+  return (await hmacSha256Hex("sassytalk-relay-key-id/v1", secret)).slice(0, 16);
+}
+
 export function timingSafeEqualHex(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   if (a.length !== b.length) return false;
@@ -250,7 +263,7 @@ function tokenV2Canonical(roomId, expSec, peer, authClass) {
 }
 
 function identityError(error) {
-  return { error, version: null, peer: null, authClass: null, expSec: null };
+  return { error, version: null, peer: null, authClass: null, expSec: null, keyIndex: -1 };
 }
 
 function encodeBase64Url(value) {

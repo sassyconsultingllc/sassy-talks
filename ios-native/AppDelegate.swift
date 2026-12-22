@@ -83,6 +83,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             } else {
                 completionHandler([.alert, .sound])
             }
+        } else if notification.request.identifier.hasPrefix("peer-emergency-") {
+            // A teammate's SOS sounds even with the app open.
+            if #available(iOS 14.0, *) {
+                completionHandler([.banner, .sound, .list])
+            } else {
+                completionHandler([.alert, .sound])
+            }
         } else {
             completionHandler([])
         }

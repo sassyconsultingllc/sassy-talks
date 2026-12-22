@@ -608,6 +608,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use crate::audio_pipeline;
+use crate::lock_order::LockRecover;
 use crate::session::SessionManager;
 use crate::state::StateMachine;
 use crate::users::UserRegistry;
@@ -826,6 +827,10 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
 
     if !transport_active && !bt_connected {
         warn!("PTT blocked: no connected peers (transport=None, BT=false)");
+        return;
+    }
+    if crate::audio::voice_locked() {
+        warn!("PTT blocked: voice is locked (no license or trial)");
         return;
     }
 
@@ -1053,6 +1058,18 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         }
     }
     100
+}
+
+/// JNI: lock or unlock voice from the app's license state. While locked,
+/// received voice is not played and PTT is refused; SOS frames are unaffected.
+#[no_mangle]
+pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nativeSetVoiceLocked(
+    _env: JNIEnv,
+    _class: JClass,
+    locked: jni::sys::jboolean,
+) {
+    crate::audio::set_voice_locked(locked != 0);
+    info!("Voice lock: {}", locked != 0);
 }
 
 /// JNI: Hard-mute or unmute RX playback (true half-duplex cut). Unlike
@@ -1826,8 +1843,9 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         if let Some(ref sm) = guard.state_machine {
             sm.set_cellular_room(sid.clone());
             info!(
-                "JNI: Cellular room synced to generated session_id ({} chars)",
-                sid.len()
+                "JNI: Cellular room synced to generated session_id ({} chars, {})",
+                sid.len(),
+                crate::cellular_transport::redact_room_id(&sid)
             );
         }
     }
@@ -1900,9 +1918,11 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
             if !imported_sid.is_empty() {
                 if let Some(ref sm) = guard.state_machine {
                     sm.set_cellular_room(imported_sid.clone());
+                    // The room id is the relay join capability: log a prefix only.
                     info!(
-                        "JNI: Cellular room synced to imported session_id {}",
-                        imported_sid
+                        "JNI: Cellular room synced to imported session_id ({} chars, {})",
+                        imported_sid.len(),
+                        crate::cellular_transport::redact_room_id(&imported_sid)
                     );
                 }
             }
@@ -2242,14 +2262,22 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
 
     guard.session_manager.clear_session();
-    // Ending a session must also drop the live transport keys. Without this
-    // the Wi-Fi path kept encrypting and sending with the ended session's key
-    // and PTT still passed its gate until the process exited.
+    // Ending a session must also drop the live transport keys (and the relay
+    // room id), even if the transport lock was poisoned. Without this the
+    // Wi-Fi path kept encrypting and sending with the ended session's key and
+    // PTT still passed its gate until the process exited.
     if let Some(sm) = guard.state_machine.as_ref() {
-        if let Ok(mut tm) = sm.get_transport().lock() {
-            tm.clear_session_keys();
-        }
+        sm.get_transport().lock_or_recover().clear_session_keys();
     }
+    // Staged handshake material from the ended session. These types zeroize
+    // their secrets on drop.
+    guard.pending_key_exchange = None;
+    guard.pending_hybrid_initiator = None;
+    guard.pending_hybrid_initiator_session = None;
+    guard.pending_hybrid_responder = None;
+    // The sealed-sender context holds a copy of the session key; it is
+    // zeroized on clear.
+    crate::cellular_transport::clear_sealed_context();
 }
 
 /// JNI: Get per-channel info as JSON array
@@ -3305,7 +3333,11 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         Ok(s) => s.into(),
         Err(_) => return,
     };
-    info!("JNI: Cellular room set ({} chars)", room.len());
+    info!(
+        "JNI: Cellular room set ({} chars, {})",
+        room.len(),
+        crate::cellular_transport::redact_room_id(&room)
+    );
 
     let state = get_jni_state();
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3332,7 +3364,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     };
 
     env.new_string(&url)
-        .unwrap_or_else(|_| env.new_string("").unwrap())
+        .unwrap_or_else(|_| JString::from(JObject::null()))
 }
 
 /// JNI: Called when Kotlin WebSocket connects successfully
@@ -3463,7 +3495,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     };
 
     env.new_string(&stats)
-        .unwrap_or_else(|_| env.new_string("{}").unwrap())
+        .unwrap_or_else(|_| JString::from(JObject::null()))
 }
 
 /// JNI: Check if WiFi transport has discovered peers
@@ -3802,6 +3834,27 @@ fn seal_emergency_frame(guard: &JniAppState, frame: &[u8]) -> Option<Vec<u8>> {
     Some(crate::protocol::encode_tlv(tlv.opcode, &sealed))
 }
 
+/// Seal an emergency beacon, or — when sealing is impossible (no session key,
+/// key cleared mid-emergency, transport lock poisoned) — permanently strip the
+/// coordinates and note from the active signal and send the bare distress
+/// call. A beacon that was built expecting a seal must never fall back to its
+/// private payload in the clear (NATIVE-020).
+fn seal_or_redact_emergency(guard: &mut JniAppState, frame: Vec<u8>) -> Vec<u8> {
+    if let Some(sealed) = seal_emergency_frame(guard, &frame) {
+        return sealed;
+    }
+    let had_private = guard
+        .emergency
+        .active_signal()
+        .map_or(false, |s| s.coord.is_some() || s.note.is_some());
+    if had_private {
+        warn!("Emergency: beacon not sealable — coordinates/note redacted");
+        guard.emergency.redact_private().unwrap_or(frame)
+    } else {
+        frame
+    }
+}
+
 /// True when a session key exists to seal a beacon payload.
 fn emergency_can_seal(guard: &JniAppState) -> bool {
     guard.state_machine.as_ref().map_or(false, |sm| {
@@ -3830,7 +3883,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
     lon_e7: jni::sys::jint,
     note: JString<'local>,
 ) -> jni::sys::jbyteArray {
-    use crate::emergency::{EmergencyKind, EmergencyState, FixedCoord};
+    use crate::emergency::{EmergencyKind, FixedCoord};
 
     let note: Option<String> = env
         .get_string(&note)
@@ -3856,20 +3909,22 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         _ => EmergencyKind::Sos,
     };
 
-    // Rebuild the controller against the CURRENT device name so a responder
-    // sees who is calling, not a stale profile name from process start.
+    // Point the controller at the CURRENT device name so a responder sees who
+    // is calling, not a stale profile name from process start.
     let sender = guard
         .state_machine
         .as_ref()
         .map(|sm| sm.get_device_name())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_string());
-    guard.emergency = EmergencyState::new(sender);
+    // rename, not a fresh controller: a re-press mid-incident must keep the
+    // stamp high-water mark so the eventual clear is not refused as stale.
+    guard.emergency.rename(sender);
 
     let frame = guard
         .emergency
         .activate_with(kind, now_ms as u64, coord, note);
-    let out = seal_emergency_frame(&guard, &frame).unwrap_or(frame);
+    let out = seal_or_redact_emergency(&mut guard, frame);
 
     info!(
         "Emergency ACTIVATED kind={:?} sealed={} coord={}",
@@ -3901,7 +3956,7 @@ pub extern "system" fn Java_com_sassyconsulting_sassytalkie_SassyTalkNative_nati
         Some(f) => f,
         None => return std::ptr::null_mut(),
     };
-    let out = seal_emergency_frame(&guard, &frame).unwrap_or(frame);
+    let out = seal_or_redact_emergency(&mut guard, frame);
 
     match env.byte_array_from_slice(&out) {
         Ok(arr) => arr.into_raw(),

@@ -62,8 +62,22 @@ pub enum ControlAction {
         stop: sassytalkie_core::ptt_frames::PttStop,
     },
     HybridOutbound(Vec<u8>),
-    Emergency,
+    /// Authenticated OP_EMERGENCY / OP_MANDOWN / OP_EMERGENCY_CLEAR. The
+    /// payload may still be sealed with the audio session key.
+    Emergency {
+        sender: String,
+        opcode: u8,
+        payload: Vec<u8>,
+    },
     InstalledPq,
+}
+
+/// Process-wide registry of active peer SOS / man-down incidents
+/// (DESKTOP-IOS-004). Shared rules live in `sassytalkie_core::peer_emergency`.
+pub fn peer_emergencies() -> &'static Mutex<sassytalkie_core::peer_emergency::PeerEmergencies> {
+    static REG: std::sync::OnceLock<Mutex<sassytalkie_core::peer_emergency::PeerEmergencies>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| Mutex::new(sassytalkie_core::peer_emergency::PeerEmergencies::new()))
 }
 
 impl ControlPlane {
@@ -182,7 +196,11 @@ impl ControlPlane {
                     None => ControlAction::Ignore,
                 }
             }
-            OP_EMERGENCY | OP_MANDOWN | OP_EMERGENCY_CLEAR => ControlAction::Emergency,
+            OP_EMERGENCY | OP_MANDOWN | OP_EMERGENCY_CLEAR => ControlAction::Emergency {
+                sender: verified.sender_id.clone(),
+                opcode: decoded.opcode,
+                payload: decoded.payload.to_vec(),
+            },
             OP_HYBRID_INIT => self.on_hybrid_init(decoded.payload, now_ms),
             OP_HYBRID_RESP => self.on_hybrid_resp(decoded.payload, now_ms),
             OP_HYBRID_CONFIRM => self.on_hybrid_confirm(decoded.payload, now_ms, install_session),

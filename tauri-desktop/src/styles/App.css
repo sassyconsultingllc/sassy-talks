@@ -1151,3 +1151,23 @@ html, body {
   background: var(--status-error);
   color: white;
 }
+
+/* Peer SOS / man-down: stays until the raiser clears it. */
+.emergency-banner {
+  background: #b91c1c;
+  color: #fff;
+  padding: 10px 14px;
+  font-size: 15px;
+  border-bottom: 2px solid #7f1d1d;
+  animation: emergency-pulse 1s ease-in-out infinite alternate;
+}
+
+@keyframes emergency-pulse {
+  from { background: #b91c1c; }
+  to { background: #dc2626; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .emergency-banner { animation: none; }
+}
+

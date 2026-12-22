@@ -18,6 +18,26 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 // Header
                 headerView
+
+                // Peer SOS stays on screen until the raiser clears it.
+                ForEach(viewModel.peerEmergencies) { e in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(e.title)
+                            .font(.system(size: 18, weight: .heavy))
+                            .foregroundColor(.white)
+                        if !e.detail.isEmpty {
+                            Text(e.detail)
+                                .font(.caption)
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.red))
+                    .padding(.top, 8)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Emergency. \(e.title). \(e.detail)")
+                }
                 
                 Spacer()
                 

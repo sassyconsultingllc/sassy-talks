@@ -1,14 +1,13 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-SP3ZQIVKSOWO
+use log::info;
+use serde::{Deserialize, Serialize};
 /// User Registry - Manages mute/favorite status for peers
 ///
 /// Each user is identified by a truncated hash of the session key they used.
 /// This provides consistent identity across reconnections within a session.
-
 use std::collections::HashMap;
-use log::info;
-use serde::{Deserialize, Serialize};
 
 /// User profile stored in registry
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,7 +54,12 @@ impl UserRegistry {
     pub fn set_muted(&mut self, id: &str, muted: bool) {
         if let Some(user) = self.users.get_mut(id) {
             user.is_muted = muted;
-            info!("UserRegistry: {} {} {}", if muted { "muted" } else { "unmuted" }, user.name, id);
+            info!(
+                "UserRegistry: {} {} {}",
+                if muted { "muted" } else { "unmuted" },
+                user.name,
+                id
+            );
         }
     }
 
@@ -68,7 +72,12 @@ impl UserRegistry {
     pub fn set_favorite(&mut self, id: &str, favorite: bool) {
         if let Some(user) = self.users.get_mut(id) {
             user.is_favorite = favorite;
-            info!("UserRegistry: {} {} {}", if favorite { "favorited" } else { "unfavorited" }, user.name, id);
+            info!(
+                "UserRegistry: {} {} {}",
+                if favorite { "favorited" } else { "unfavorited" },
+                user.name,
+                id
+            );
         }
     }
 
@@ -100,7 +109,7 @@ impl UserRegistry {
 
     /// Derive a user ID from session key bytes (first 8 bytes of SHA-256)
     pub fn derive_user_id(session_key: &[u8]) -> String {
-        use sha2::{Sha256, Digest};
+        use sha2::{Digest, Sha256};
         let hash = Sha256::digest(session_key);
         hex::encode(&hash[..8])
     }

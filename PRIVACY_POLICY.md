@@ -1,236 +1,99 @@
 <!--
    Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
    Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-   CodeMark: SCLLC1-sassytalkie-MROFUXGIE3VP
 -->
-# Privacy Policy for Sassy-Talk (SassyTalkie)
+# Sassy-Talk Privacy Policy
 
-**Last Updated:** September 22, 2026
+**Version 3.0.0. Effective December 20, 2026.**
+Sassy Consulting LLC, Prairie du Sac, Wisconsin, USA. Contact: info@sassyconsultingllc.com
 
-**Effective Date:** January 14, 2025
+This policy covers the Sassy-Talk apps for Android, iOS and desktop, and the Sassy-Talk relay service. It describes what the apps actually do, as of version 3.2.18. If a later version changes any data flow below, this policy is updated before that version ships.
 
----
+## Summary
 
-## Overview
+- Sassy-Talk has no user accounts and shows no ads. We do not sell or share personal data for advertising.
+- Voice audio is encrypted on your device with a session key that only the members of your session hold. Our relay forwards that ciphertext and cannot decrypt it.
+- Some data does reach servers: our relay on Cloudflare (to carry encrypted audio and wake sleeping phones), Google and Apple push services (to wake a sleeping phone), and, if you buy or redeem a license, our license service. Each is listed below with what it holds and for how long.
 
-Sassy-Talk ("the App") is a secure Push-to-Talk (PTT) walkie-talkie application developed by Sassy Consulting LLC. Audio is encrypted end-to-end on your device. This Privacy Policy explains what infrastructure the App may contact and what it does not collect.
+## 1. How Sassy-Talk carries your voice
 
----
+| Path | What leaves your device | Who can read the audio |
+|---|---|---|
+| Bluetooth / Wi-Fi Direct / local Wi-Fi | Encrypted audio frames, sent directly to nearby devices | Only session members |
+| Cellular relay (`relay.sassyconsultingllc.com`, run on Cloudflare) | Encrypted audio and control frames | Only session members. The relay sees ciphertext. |
 
-## How communication works
+Audio is encrypted with AES-256-GCM. Session keys are created on a device and shared by QR code or invite link. Key exchanges use X25519, and the post-quantum hybrid mode adds ML-KEM-768.
 
-Local Bluetooth / Wi‑Fi multicast paths stay on your LAN and do not contact Sassy Consulting servers. When you use the **cellular relay**, encrypted audio ciphertext is forwarded through a Cloudflare Worker at `relay.sassyconsultingllc.com`. The relay cannot decrypt your audio.
+## 2. Data processed by our servers
 
-Optional **wake notifications** (Android) may register a Firebase Cloud Messaging (FCM) token with the relay so an offline peer can be woken; the push carries a room id only — never audio. Delivery uses Google FCM.
+| Data | Why | Where | Retention |
+|---|---|---|---|
+| IP address, request time, request URL (which includes the relay room identifier) | Routing and abuse prevention | Cloudflare | Cloudflare's short-term request logs |
+| Relay room identifier and a random per-install peer identifier | Delivering frames to the right session | Relay memory | While the room is active |
+| Encrypted audio and control frames | Forwarding to session members. When a member's phone is asleep, up to about 30 seconds of ciphertext is held so it can catch up after waking. | Relay memory | Up to about 30 seconds, never written to disk |
+| Push token (Firebase Cloud Messaging on Android, Apple Push Notification service on iOS), with the room and peer identifiers | Waking a sleeping phone when a teammate transmits or raises an emergency | Cloudflare KV | 30 days from your last registration, or until you leave the session |
+| Encrypted share-link payload | Sending a session invite as a link | Cloudflare KV | Deleted when first opened, or after its expiry (at most 30 days) |
+| License key (as a keyed hash), purchase email, a hashed device identifier, device model name, app version | Verifying a license or promo code and enforcing its device limit (direct-download and promo licenses only) | Cloudflare D1 | While the license exists; deleted on request (section 9) |
 
-Paid unlocks use **Google Play Billing** (Play builds) or a **license API** on the relay (direct APK). We do not create user accounts or store conversation recordings.
+Wake pushes carry the room identifier and, for an emergency, a flag that says it is an emergency. They never carry audio, text, names or location.
 
-We do **not**: sell your data, serve ads, access your contacts, or claim there are “no central servers / no third parties” — Cloudflare (relay) and, when enabled, Google (FCM / Play) are involved as described above.
+## 3. Data shared with other members of your session
 
----
+Members of a session receive your display name, emoji and color (from the Profile screen), a random sender identifier, and your encrypted audio. When you raise an emergency, they receive your display name and the emergency type, sealed under the session key whenever one is available. On iOS and desktop, the device name is also shown to session members as a label.
 
-## Information We DO NOT Collect
+## 4. Data stored on your device
 
-- Names, email addresses, or phone numbers as account PII (license checkout email, if any, is handled by the payment provider / license flow — not stored as chat identity)
-- Conversation history or voice recordings on our servers
-- Location tracking beyond what Cloudflare connection routing may see as an IP
-- Analytics SDKs or advertising identifiers for marketing
-- Cookies in the native apps
+| Data | Notes |
+|---|---|
+| Session keys and invite secrets | Encrypted at rest with the Android Keystore, iOS Keychain or the desktop OS vault |
+| Profile (name, emoji, color) and settings | Removed when you clear app data or uninstall |
+| Recent audio for replay, captions and an activity timeline | Kept on the device for instant replay; removed when you clear app data or uninstall |
+| Session history (session names and participant display names) | Shown under My Cohorts; you can clear it there |
+| Emergency audit log | A tamper-evident local record of emergencies raised and received. It leaves the device only if you export it. |
+| Diagnostics | Generated on the device; shared only if you copy or share it yourself |
 
----
+## 5. Third-party services
 
-## Permissions Required
+| Service | Used for | What it receives |
+|---|---|---|
+| Cloudflare | Relay, KV, D1 | Section 2 |
+| Google Firebase Cloud Messaging (Android) | Waking a sleeping phone | Push token, room identifier, emergency flag |
+| Apple Push Notification service (iOS) | Waking a sleeping phone | Push token, room identifier, emergency flag |
+| Google Play Billing (Android, Play version) | Purchases | Handled by Google under Google's privacy policy. We receive only whether a purchase is valid. |
+| Apple App Store / StoreKit (iOS) | Purchases | Handled by Apple. We receive only whether a purchase is valid. |
+| Google ML Kit (Android) | QR scanning and live translation | QR scanning runs on the device. Translation runs on the device after a one-time language-model download from Google. |
+| Speech recognition (Android, live captions only) | Turning your speech into captions | Uses the device's speech service, which Google provides on most phones. Where the device offers on-device recognition, Sassy-Talk uses it. Otherwise the speech service may process audio on its provider's servers. Captions are off until you turn them on. |
 
-The App requires the following Android permissions to function:
+Sassy-Talk contains no analytics, advertising or crash-reporting SDKs.
 
-### 🎤 RECORD_AUDIO
-- **Purpose:** Capture your voice when you press the Push-to-Talk button
-- **Usage:** Audio is transmitted directly to your connected peer device via Bluetooth
-- **Storage:** Audio is NOT saved to your device or transmitted to any server
+## 6. Permissions (Android)
 
-### 📡 BLUETOOTH / BLUETOOTH_ADMIN / BLUETOOTH_CONNECT / BLUETOOTH_SCAN
-- **Purpose:** Establish peer-to-peer connections with other devices running Sassy-Talk
-- **Usage:** Connect to paired Bluetooth devices for direct communication
-- **Data:** Only paired device names and MAC addresses are accessed (standard Bluetooth pairing)
+| Permission | Why |
+|---|---|
+| Microphone | Capturing your voice while you hold push-to-talk, and captions when you turn them on |
+| Camera | Scanning session QR codes |
+| Bluetooth (connect, scan, advertise) | Finding and talking to nearby devices. Scanning is flagged as not used for location. |
+| Location (Android 11 and earlier only) | Required by those Android versions for Bluetooth scanning. Sassy-Talk does not read your location. |
+| Internet, network and Wi-Fi state, Wi-Fi multicast | Relay and local Wi-Fi paths |
+| Notifications | Radio status, incoming emergencies and wake alerts |
+| Foreground service, wake lock, battery-optimization exemption | Keeping the radio reachable with the screen off |
 
-### 🌐 INTERNET (Optional)
-- **Purpose:** Reserved for future features (currently unused)
-- **Usage:** No internet communication occurs in the current version
-- **Note:** The app functions fully without an internet connection
+## 7. Location
 
-### 📶 ACCESS_WIFI_STATE / CHANGE_WIFI_MULTICAST_STATE
-- **Purpose:** Reserved for future WiFi Direct features (currently unused)
-- **Usage:** No WiFi data is currently transmitted
+Sassy-Talk does not collect your location in this version. The emergency format can carry coordinates, but only if they are sealed under the session key. The Android app does not attach them yet.
 
----
+## 8. Children
 
-## How Your Data is Handled
+Sassy-Talk is not directed at children under 13, and we do not knowingly collect their personal data. Contact us if you believe a child's data reached our services, and we will delete it.
 
-### Peer-to-Peer Architecture
-All voice communication occurs **directly between your device and your peer's device** using Bluetooth RFCOMM protocol. There are no intermediary servers.
+## 9. Your rights
 
-### Local Processing Only
-- Voice data is captured from your microphone
-- Encoded on your device
-- Transmitted directly via Bluetooth to the paired device
-- Received and decoded on the peer's device
-- Played through the peer's speaker
+Wherever you live, you can ask us to tell you what data our services hold about you, or to correct or delete it. Write to info@sassyconsultingllc.com with your license key or purchase email, or with the room you used. Leaving a session in the app deletes your push registration for that room. Residents of the EU, EEA and UK (GDPR), California (CCPA/CPRA), Canada (PIPEDA), Brazil (LGPD) and South Africa (POPIA) have these rights by law, and may also complain to their data protection authority. Our legal basis under GDPR is the performance of the service you asked for and, for abuse prevention, our legitimate interest.
 
-### No Storage
-- Audio is processed in real-time and discarded immediately
-- No recordings are saved
-- No conversation logs are kept
-- No connection history is stored (beyond Android's standard Bluetooth pairing cache)
+## 10. Security
 
-### Encryption
-- All voice data transmitted between devices is **encrypted** using industry-standard AES-256-GCM encryption
-- Encryption keys are generated locally and never leave your device
-- End-to-end encryption ensures only your paired device can decrypt your voice
+All voice is end-to-end encrypted. Release builds block screenshots of the radio screens. Relay connections use TLS with certificate pinning. Report a security issue to info@sassyconsultingllc.com.
 
----
+## 11. Changes
 
-## Third-Party Services
-
-**We do not use any third-party services, SDKs, or analytics platforms.**
-
-The App is built entirely with:
-- Rust programming language
-- Android native APIs
-- No external libraries that collect data
-
----
-
-## Children's Privacy
-
-Sassy-Talk does not knowingly collect any personal information from children under 13 years of age. Since the App collects no personal data whatsoever, it is inherently compliant with COPPA (Children's Online Privacy Protection Act).
-
----
-
-## Data Security
-
-While we do not collect or store your data, we take security seriously:
-
-- ✅ **End-to-end encryption** for all voice transmissions
-- ✅ **Local-only processing** - no cloud storage
-- ✅ **Open-source architecture** - code can be audited
-- ✅ **Minimal permissions** - only essential Android permissions requested
-- ✅ **No user accounts** - no authentication data to compromise
-
----
-
-## Your Rights
-
-Since we do not collect or store any personal data:
-- There is no data to access, correct, or delete
-- There are no profiles to manage
-- No opt-out procedures are necessary
-
-You can uninstall the App at any time to completely remove it from your device.
-
----
-
-## Changes to This Privacy Policy
-
-We may update this Privacy Policy from time to time. We will notify you of any changes by:
-- Posting the new Privacy Policy on our website
-- Updating the "Last Updated" date at the top of this document
-- Providing in-app notification (if applicable)
-
-Your continued use of the App after any changes indicates your acceptance of the updated Privacy Policy.
-
----
-
-## Compliance
-
-This Privacy Policy is designed to comply with:
-- 🇪🇺 **GDPR** (General Data Protection Regulation)
-- 🇺🇸 **CCPA** (California Consumer Privacy Act)
-- 🇺🇸 **COPPA** (Children's Online Privacy Protection Act)
-- 📱 **Google Play Store** data safety requirements
-- 🍎 **Apple App Store** privacy requirements
-
----
-
-## Technical Details (For Transparency)
-
-### Data Flow
-```
-[Your Microphone] 
-    ↓ (Local capture)
-[Audio Encoding]
-    ↓ (AES-256 encryption)
-[Bluetooth RFCOMM]
-    ↓ (Direct transmission)
-[Peer Device]
-    ↓ (Decryption)
-[Peer Speaker]
-```
-
-### What Happens to Your Voice
-1. Captured by microphone when PTT pressed
-2. Encoded into digital format
-3. Encrypted with AES-256-GCM
-4. Transmitted via Bluetooth
-5. Decrypted on peer device
-6. Played through speaker
-7. **Discarded** (no storage)
-
----
-
-## Contact Us
-
-If you have questions about this Privacy Policy or the App's data practices:
-
-**Sassy Consulting LLC**
-- Website: https://saukprairieriverview.com
-- Email: contact@sassyconsulting.com (replace with your actual email)
-- Address: [Your Business Address]
-
----
-
-## Consent
-
-By downloading, installing, or using Sassy-Talk, you acknowledge that:
-1. You have read and understood this Privacy Policy
-2. You agree to the collection and use of information as described
-3. You understand the App operates peer-to-peer with no central servers
-4. You grant the necessary Android permissions for the App to function
-
----
-
-## Summary for Google Play Store
-
-**Data Safety Section Summary:**
-
-- ✅ **Data Collected:** None
-- ✅ **Data Shared:** None
-- ✅ **Data Transmitted:** Encrypted voice (peer-to-peer only, no servers)
-- ✅ **Data Stored:** None
-- ✅ **Encryption:** Yes (AES-256-GCM end-to-end)
-- ✅ **Can Request Data Deletion:** N/A (no data collected)
-- ✅ **Third-Party Data Sharing:** None
-
-**Permissions Justification:**
-- `RECORD_AUDIO`: Core functionality (voice communication)
-- `BLUETOOTH_*`: Core functionality (peer connection)
-- `INTERNET`: Declared but unused (reserved for future features)
-
----
-
-*This privacy policy is effective as of January 14, 2025, and applies to all versions of Sassy-Talk distributed through official channels.*
-
----
-
-## Legal Disclaimer
-
-Sassy-Talk is provided "as is" without warranties of any kind. While we implement strong encryption and security practices, users should be aware that:
-- Bluetooth connections have a limited range (~10-100 meters)
-- Physical proximity to your communication partner is required
-- Standard Bluetooth security limitations apply
-- Users are responsible for complying with local laws regarding radio communications
-
----
-
-**Version:** 1.0.0  
-**Policy Version:** 1.0  
-**Last Reviewed:** January 14, 2025
+We post changes here and update the version and effective date. Material changes are also noted in the app's release notes.

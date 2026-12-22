@@ -321,7 +321,10 @@ impl CellularTransport {
             }
         };
         self.set_state(CellularState::Connected);
-        info!("Cellular: connected to room '{}'", self.config.room_id);
+        info!(
+            "Cellular: connected to room ({} chars)",
+            self.config.room_id.len()
+        );
 
         // Take the outbound receiver once; the supervisor owns it across
         // reconnects so buffered frames survive a socket drop.
@@ -356,7 +359,10 @@ impl CellularTransport {
                 Ok(stream) => {
                     attempt = 0;
                     self.set_state(CellularState::Connected);
-                    info!("Cellular: reconnected to room '{}'", self.config.room_id);
+                    info!(
+                        "Cellular: reconnected to room ({} chars)",
+                        self.config.room_id.len()
+                    );
                     self.clone().run_io(stream, &mut out_rx).await;
                     self.set_state(CellularState::Disconnected);
                 }
@@ -556,7 +562,35 @@ impl CellularTransport {
                 );
                 return;
             }
-            ControlAction::Heartbeat | ControlAction::Emergency | ControlAction::InstalledPq => {
+            ControlAction::Heartbeat | ControlAction::InstalledPq => {
+                return;
+            }
+            ControlAction::Emergency {
+                sender,
+                opcode,
+                payload,
+            } => {
+                use sassytalkie_core::peer_emergency::PeerEmergencyEvent;
+                let event = super::control_plane::peer_emergencies()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_frame(
+                        &sender,
+                        opcode,
+                        &payload,
+                        |p| self.crypto.lock().unwrap().decrypt(p).ok(),
+                        now_ms,
+                    );
+                match event {
+                    PeerEmergencyEvent::Raised(e) => {
+                        warn!("Cellular: peer emergency raised kind={}", e.kind)
+                    }
+                    PeerEmergencyEvent::Cleared { .. } => info!("Cellular: peer emergency cleared"),
+                    PeerEmergencyEvent::Rejected(why) => {
+                        warn!("Cellular: peer emergency frame rejected reason={}", why)
+                    }
+                    PeerEmergencyEvent::Refreshed => {}
+                }
                 return;
             }
             ControlAction::FloorStart { sender, start } => {
@@ -703,7 +737,9 @@ impl CellularTransport {
     pub fn stats_json(&self) -> String {
         serde_json::json!({
             "state": self.state().as_str(),
-            "room": self.config.room_id,
+            // Prefix only: the full room id is the relay join capability and
+            // stats end up in diagnostics that users paste into chats.
+            "room": self.config.room_id.chars().take(8).collect::<String>(),
             "sent": self.packets_sent.load(Ordering::Relaxed),
             "received": self.packets_received.load(Ordering::Relaxed),
             "outbound_queue": self.outbound_tx.metrics(),

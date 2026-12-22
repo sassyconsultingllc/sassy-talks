@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
 // Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
 // CodeMark: SCLLC1-sassytalkie-OCHBVFKEDGW5
+use crate::lock_order::LockRecover;
 use log::{info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 /// State Machine - Central coordinator for all subsystems
@@ -115,10 +116,10 @@ impl StateMachine {
 
     pub fn initialize(&self) -> Result<(), String> {
         info!("StateMachine: initializing");
-        let audio = self.audio.lock().unwrap();
+        let audio = self.audio.lock_or_recover();
         audio.init_recorder()?;
         audio.init_player()?;
-        *self.state.lock().unwrap() = AppState::Ready;
+        *self.state.lock_or_recover() = AppState::Ready;
         info!("StateMachine: ready");
         Ok(())
     }
@@ -126,10 +127,11 @@ impl StateMachine {
     pub fn shutdown(&self) -> Result<(), String> {
         info!("StateMachine: shutting down");
         self.stop_audio_threads();
-        self.disconnect()?;
-        let audio = self.audio.lock().unwrap();
-        let _ = audio.release();
-        Ok(())
+        // Release audio even if disconnect fails, so the mic is not left held.
+        let mut errors = crate::audio::TeardownErrors::default();
+        errors.record("disconnect", self.disconnect());
+        errors.record("audio release", self.audio.lock_or_recover().release());
+        errors.finish()
     }
 
     // ── Audio Pipeline Threads ──
@@ -143,11 +145,12 @@ impl StateMachine {
         self.tx_running.store(true, Ordering::SeqCst);
         self.rx_running.store(true, Ordering::SeqCst);
 
-        // spawn_*_thread now returns io::Result. Thread-spawn failure
-        // (OOM, ulimit) shouldn't abort the entire process — log, leave
-        // the corresponding atomic in "running" state so a future
-        // start_pipeline() can try again, and let the upper layer cope
-        // with the degraded state.
+        // spawn_*_thread returns io::Result. Thread-spawn failure (OOM,
+        // ulimit) shouldn't abort the entire process. The pipeline is
+        // all-or-nothing: if either thread fails to spawn, the other is
+        // stopped and joined and both flags end up false, so a later
+        // start_audio_pipeline() starts cleanly instead of spawning a
+        // second RX thread next to an orphaned one.
         match audio_pipeline::spawn_tx_thread(
             Arc::clone(&self.tx_running),
             Arc::clone(&self.ptt_pressed),
@@ -159,11 +162,13 @@ impl StateMachine {
             self.device_name.clone(),
         ) {
             Ok(tx) => {
-                *self.tx_handle.lock().unwrap() = Some(tx);
+                *self.tx_handle.lock_or_recover() = Some(tx);
             }
             Err(e) => {
                 warn!("StateMachine: failed to spawn TX thread: {}", e);
                 self.tx_running.store(false, Ordering::SeqCst);
+                self.rx_running.store(false, Ordering::SeqCst);
+                return;
             }
         }
 
@@ -179,11 +184,13 @@ impl StateMachine {
             self.local_sender_id.clone(),
         ) {
             Ok(rx) => {
-                *self.rx_handle.lock().unwrap() = Some(rx);
+                *self.rx_handle.lock_or_recover() = Some(rx);
             }
             Err(e) => {
                 warn!("StateMachine: failed to spawn RX thread: {}", e);
-                self.rx_running.store(false, Ordering::SeqCst);
+                // Stops and joins the TX thread and clears both flags.
+                self.stop_audio_threads();
+                return;
             }
         }
 
@@ -196,8 +203,8 @@ impl StateMachine {
         self.tx_running.store(false, Ordering::SeqCst);
         self.rx_running.store(false, Ordering::SeqCst);
 
-        let tx = self.tx_handle.lock().unwrap().take();
-        let rx = self.rx_handle.lock().unwrap().take();
+        let tx = self.tx_handle.lock_or_recover().take();
+        let rx = self.rx_handle.lock_or_recover().take();
         if let Some(h) = tx {
             if let Err(e) = h.join() {
                 warn!("TX thread join panicked: {:?}", e);
@@ -208,7 +215,7 @@ impl StateMachine {
                 warn!("RX thread join panicked: {:?}", e);
             }
         }
-        self.rx_shared.lock().unwrap().reset();
+        self.rx_shared.lock_or_recover().reset();
         info!("StateMachine: audio pipeline stopped");
     }
 
@@ -220,11 +227,11 @@ impl StateMachine {
         info!("StateMachine: WiFi Direct group formed");
 
         {
-            let mut transport = self.transport.lock().unwrap();
+            let mut transport = self.transport.lock_or_recover();
             transport.on_wifi_direct_connected()?;
         }
 
-        *self.state.lock().unwrap() = AppState::Connected;
+        *self.state.lock_or_recover() = AppState::Connected;
         self.start_audio_pipeline();
         Ok(())
     }
@@ -232,19 +239,31 @@ impl StateMachine {
     /// Called by Kotlin JNI when WiFi Direct group is dissolved.
     pub fn on_wifi_direct_disconnected(&self) {
         info!("StateMachine: WiFi Direct group dissolved");
-        self.stop_audio_threads();
 
-        {
-            let mut transport = self.transport.lock().unwrap();
+        // Same rule as on_cellular_disconnected: only the WiFi socket goes
+        // down here. A P2P group drop used to stop the shared audio threads
+        // unconditionally, silencing a healthy relay or Bluetooth session
+        // until a manual reconnect (NATIVE-014). The transport lock is
+        // released before stop_audio_threads because those threads take it.
+        let audio_still_live = {
+            let mut transport = self.transport.lock_or_recover();
             transport.on_wifi_direct_disconnected();
+            transport.has_live_audio_path()
+        };
+
+        if audio_still_live {
+            info!("StateMachine: WiFi Direct down but another path is live — audio pipeline kept running");
+            return;
         }
 
-        let current = *self.state.lock().unwrap();
+        self.stop_audio_threads();
+
+        let current = *self.state.lock_or_recover();
         if current == AppState::Connected
             || current == AppState::Transmitting
             || current == AppState::Receiving
         {
-            *self.state.lock().unwrap() = AppState::Ready;
+            *self.state.lock_or_recover() = AppState::Ready;
         }
     }
 
@@ -254,17 +273,17 @@ impl StateMachine {
     /// Call this when devices are on the same WiFi network (no WiFi Direct needed).
     pub fn connect_wifi_multicast(&self) -> Result<(), String> {
         info!("StateMachine: connecting via WiFi multicast (cross-platform)");
-        *self.state.lock().unwrap() = AppState::Connecting;
+        *self.state.lock_or_recover() = AppState::Connecting;
 
         {
-            let mut transport = self.transport.lock().unwrap();
+            let mut transport = self.transport.lock_or_recover();
             transport.connect_wifi_multicast().map_err(|e| {
-                *self.state.lock().unwrap() = AppState::Error;
+                *self.state.lock_or_recover() = AppState::Error;
                 e
             })?;
         }
 
-        *self.state.lock().unwrap() = AppState::Connected;
+        *self.state.lock_or_recover() = AppState::Connected;
         self.start_audio_pipeline();
         info!("StateMachine: WiFi multicast connected, audio pipeline started");
         Ok(())
@@ -274,13 +293,13 @@ impl StateMachine {
 
     /// Set the cellular relay room ID (from QR session_id)
     pub fn set_cellular_room(&self, room_id: String) {
-        let mut transport = self.transport.lock().unwrap();
+        let mut transport = self.transport.lock_or_recover();
         transport.set_cellular_room(room_id);
     }
 
     /// Get the WebSocket URL for Kotlin to connect to
     pub fn get_cellular_ws_url(&self) -> String {
-        self.transport.lock().unwrap().get_cellular_ws_url()
+        self.transport.lock_or_recover().get_cellular_ws_url()
     }
 
     /// Called by Kotlin JNI when the cellular WebSocket connects
@@ -288,11 +307,11 @@ impl StateMachine {
         info!("StateMachine: cellular WebSocket connected");
 
         {
-            let mut transport = self.transport.lock().unwrap();
+            let mut transport = self.transport.lock_or_recover();
             transport.on_cellular_connected()?;
         }
 
-        *self.state.lock().unwrap() = AppState::Connected;
+        *self.state.lock_or_recover() = AppState::Connected;
         self.start_audio_pipeline();
         info!("StateMachine: cellular connected, audio pipeline started");
         Ok(())
@@ -312,7 +331,7 @@ impl StateMachine {
         // threads take that lock, so joining them while holding it would
         // deadlock.)
         let audio_still_live = {
-            let mut transport = self.transport.lock().unwrap();
+            let mut transport = self.transport.lock_or_recover();
             transport.on_cellular_disconnected(reason);
             // Keep TX/RX threads when WiFi OR Bluetooth still carries audio —
             // stopping here after a relay flap with RFCOMM up caused silent PTT
@@ -328,30 +347,30 @@ impl StateMachine {
 
         self.stop_audio_threads();
 
-        let current = *self.state.lock().unwrap();
+        let current = *self.state.lock_or_recover();
         if current == AppState::Connected
             || current == AppState::Transmitting
             || current == AppState::Receiving
         {
-            *self.state.lock().unwrap() = AppState::Ready;
+            *self.state.lock_or_recover() = AppState::Ready;
         }
     }
 
     /// Called by Kotlin JNI when a binary message arrives from the relay
     pub fn on_cellular_message(&self, data: Vec<u8>) {
-        let mut transport = self.transport.lock().unwrap();
+        let mut transport = self.transport.lock_or_recover();
         transport.on_cellular_message(data);
     }
 
     /// Called by Kotlin JNI when the WebSocket has an error
     pub fn on_cellular_error(&self, error: &str) {
-        let mut transport = self.transport.lock().unwrap();
+        let mut transport = self.transport.lock_or_recover();
         transport.on_cellular_error(error);
     }
 
     /// Poll outbound cellular queue (called by Kotlin timer)
     pub fn poll_cellular_outbound(&self) -> Option<Vec<u8>> {
-        self.transport.lock().unwrap().poll_cellular_outbound()
+        self.transport.lock_or_recover().poll_cellular_outbound()
     }
 
     pub fn report_cellular_send_result(&self, success: bool) {
@@ -362,7 +381,7 @@ impl StateMachine {
     }
 
     pub fn poll_bluetooth_outbound(&self) -> Option<Vec<u8>> {
-        self.transport.lock().unwrap().poll_bluetooth_outbound()
+        self.transport.lock_or_recover().poll_bluetooth_outbound()
     }
 
     pub fn report_bluetooth_send_result(&self, success: bool) {
@@ -374,12 +393,12 @@ impl StateMachine {
 
     /// Get cellular transport state
     pub fn get_cellular_state(&self) -> CellularState {
-        self.transport.lock().unwrap().cellular_state()
+        self.transport.lock_or_recover().cellular_state()
     }
 
     /// Get cellular stats JSON
     pub fn get_cellular_stats(&self) -> String {
-        self.transport.lock().unwrap().get_cellular_stats()
+        self.transport.lock_or_recover().get_cellular_stats()
     }
 
     // ── Bluetooth Connection ──
@@ -390,11 +409,11 @@ impl StateMachine {
         info!("StateMachine: Bluetooth RFCOMM connected");
 
         {
-            let mut transport = self.transport.lock().unwrap();
+            let mut transport = self.transport.lock_or_recover();
             transport.on_bluetooth_connected();
         }
 
-        *self.state.lock().unwrap() = AppState::Connected;
+        *self.state.lock_or_recover() = AppState::Connected;
         self.start_audio_pipeline();
         info!("StateMachine: Bluetooth connected, audio pipeline started");
     }
@@ -408,7 +427,7 @@ impl StateMachine {
         // dropping must not kill the shared TX/RX threads that carry WiFi and
         // relay audio.
         let ip_still_live = {
-            let mut transport = self.transport.lock().unwrap();
+            let mut transport = self.transport.lock_or_recover();
             transport.on_bluetooth_disconnected();
             transport.has_live_ip_transport()
         };
@@ -422,12 +441,12 @@ impl StateMachine {
 
         self.stop_audio_threads();
 
-        let current = *self.state.lock().unwrap();
+        let current = *self.state.lock_or_recover();
         if current == AppState::Connected
             || current == AppState::Transmitting
             || current == AppState::Receiving
         {
-            *self.state.lock().unwrap() = AppState::Ready;
+            *self.state.lock_or_recover() = AppState::Ready;
         }
     }
 
@@ -435,42 +454,42 @@ impl StateMachine {
 
     pub fn disconnect(&self) -> Result<(), String> {
         info!("StateMachine: disconnecting");
-        *self.state.lock().unwrap() = AppState::Disconnecting;
+        *self.state.lock_or_recover() = AppState::Disconnecting;
 
         self.stop_audio_threads();
         // Preserve history so the timeline's replay button still works after
         // a disconnect. `clear()` wipes history too — use it only for hard
         // resets (logout, etc.). See AudioCache::clear vs clear_active.
-        self.audio_cache.lock().unwrap().clear_active();
+        self.audio_cache.lock_or_recover().clear_active();
 
-        let mut transport = self.transport.lock().unwrap();
+        let mut transport = self.transport.lock_or_recover();
         transport.disconnect()?;
-        *self.state.lock().unwrap() = AppState::Ready;
+        *self.state.lock_or_recover() = AppState::Ready;
         Ok(())
     }
 
     // ── WiFi ──
 
     pub fn init_wifi(&self) -> Result<(), String> {
-        self.transport.lock().unwrap().init_wifi()
+        self.transport.lock_or_recover().init_wifi()
     }
 
     pub fn get_wifi_state(&self) -> crate::wifi_transport::WifiState {
-        self.transport.lock().unwrap().wifi_state()
+        self.transport.lock_or_recover().wifi_state()
     }
 
     pub fn get_wifi_peers(&self) -> Vec<crate::wifi_transport::WifiPeer> {
-        self.transport.lock().unwrap().get_wifi_peers().to_vec()
+        self.transport.lock_or_recover().get_wifi_peers().to_vec()
     }
 
     pub fn has_wifi_peers(&self) -> bool {
-        self.transport.lock().unwrap().has_wifi_peers()
+        self.transport.lock_or_recover().has_wifi_peers()
     }
 
     // ── WiFi Direct ──
 
     pub fn get_wifi_direct_state(&self) -> WifiDirectState {
-        self.transport.lock().unwrap().wifi_direct_state()
+        self.transport.lock_or_recover().wifi_direct_state()
     }
 
     pub fn get_wifi_direct_peers(&self) -> Vec<WifiDirectPeer> {
@@ -482,43 +501,43 @@ impl StateMachine {
     }
 
     pub fn has_wifi_direct_peers(&self) -> bool {
-        self.transport.lock().unwrap().has_wifi_direct_peers()
+        self.transport.lock_or_recover().has_wifi_direct_peers()
     }
 
     pub fn get_wifi_direct_role(&self) -> GroupRole {
-        self.transport.lock().unwrap().wifi_direct_role()
+        self.transport.lock_or_recover().wifi_direct_role()
     }
 
     // ── Transport ──
 
     pub fn get_active_transport(&self) -> ActiveTransport {
-        self.transport.lock().unwrap().active_transport()
+        self.transport.lock_or_recover().active_transport()
     }
 
     pub fn get_preferred_transport(&self) -> ActiveTransport {
-        self.transport.lock().unwrap().preferred_transport()
+        self.transport.lock_or_recover().preferred_transport()
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.transport.lock().unwrap().is_encrypted()
+        self.transport.lock_or_recover().is_encrypted()
     }
 
     pub fn set_crypto_session(&self, session: CryptoSession) {
-        self.transport.lock().unwrap().set_crypto(session);
+        self.transport.lock_or_recover().set_crypto(session);
         info!("StateMachine: crypto session set");
     }
 
     pub fn arm_pending_rx(&self, session: CryptoSession) {
-        self.transport.lock().unwrap().arm_pending_rx(session);
+        self.transport.lock_or_recover().arm_pending_rx(session);
         info!("StateMachine: staged hybrid RX armed");
     }
 
     pub fn discard_pending_rx(&self) {
-        self.transport.lock().unwrap().discard_pending_rx();
+        self.transport.lock_or_recover().discard_pending_rx();
     }
 
     pub fn set_psk(&self, key: &[u8; 32]) {
-        self.transport.lock().unwrap().set_psk(key);
+        self.transport.lock_or_recover().set_psk(key);
     }
 
     pub fn get_transport(&self) -> &Arc<Mutex<TransportManager>> {
@@ -543,22 +562,25 @@ impl StateMachine {
         self.device_name = name.clone();
         self.local_sender_id = Self::derive_sender_id(&name, &self.install_salt);
         // Update transport too
-        let mut transport = self.transport.lock().unwrap();
+        let mut transport = self.transport.lock_or_recover();
         transport.set_device_name(&name);
     }
 
     // ── PTT ──
 
     pub fn on_ptt_press(&self) -> Result<(), String> {
+        if crate::audio::voice_locked() {
+            return Err("voice is locked until the app is unlocked".to_string());
+        }
         self.ptt_pressed.store(true, Ordering::SeqCst);
-        *self.state.lock().unwrap() = AppState::Transmitting;
+        *self.state.lock_or_recover() = AppState::Transmitting;
         info!("PTT pressed");
         Ok(())
     }
 
     pub fn on_ptt_release(&self) -> Result<(), String> {
         self.ptt_pressed.store(false, Ordering::SeqCst);
-        *self.state.lock().unwrap() = AppState::Connected;
+        *self.state.lock_or_recover() = AppState::Connected;
         info!("PTT released");
         Ok(())
     }
@@ -570,7 +592,7 @@ impl StateMachine {
     // ── State / Accessors ──
 
     pub fn get_state(&self) -> AppState {
-        *self.state.lock().unwrap()
+        *self.state.lock_or_recover()
     }
 
     pub fn get_audio_cache(&self) -> &Arc<Mutex<AudioCache>> {
@@ -590,7 +612,7 @@ impl Drop for StateMachine {
     fn drop(&mut self) {
         self.stop_audio_threads();
         // disconnect from transport
-        let mut transport = self.transport.lock().unwrap();
+        let mut transport = self.transport.lock_or_recover();
         let _ = transport.disconnect();
     }
 }

@@ -22,7 +22,7 @@
  *   - The decryption key lives only in the URL #fragment, which browsers never
  *     transmit to the server. So the worker cannot see it, and the page resolves
  *     the full deep link entirely client-side from `location.hash`.
- *   - We do NOT fetch GET /share/<id> here and we do NOT burn the one-time blob.
+ *   - We do NOT fetch GET /share/<id> here and we do NOT burn a burn-after-read blob.
  *     This is a static chooser; the real fetch+decrypt only happens inside the
  *     app after it opens the link.
  *
@@ -217,7 +217,7 @@ const LANDING_HTML = `<!DOCTYPE html>
     <div id="warn" class="warn" role="alert"></div>
 
     <h1>You've been invited</h1>
-    <p class="sub">Open this encrypted, one-time session invite in the SassyTalk app.</p>
+    <p class="sub">Open this encrypted session invite in the SassyTalk app.</p>
 
     <a id="open" class="btn btn-primary" href="#">Open in SassyTalk</a>
     <a class="btn btn-secondary" href="${PLAY_URL}">Get SassyTalk for Android</a>
@@ -346,7 +346,7 @@ const LANDING_HTML = `<!DOCTYPE html>
         }
       }
 
-      // Expiry check that cannot burn a one-time invite: HEAD reveals only
+      // Expiry check that cannot burn a burn-after-read invite: HEAD reveals only
       // whether the blob exists. The key is never sent — the fetch URL is
       // built from the id alone. Any check failure falls through to opening
       // the app, which reports expiry itself.
@@ -354,7 +354,7 @@ const LANDING_HTML = `<!DOCTYPE html>
         window.fetch('/share/' + inviteId(), { method: 'HEAD' })
           .then(function (res) {
             if (res.status === 404) {
-              showWarn('This invite has expired or was already used.');
+              showWarn('This invite is no longer available. It may have expired, been revoked or already been opened.');
             } else {
               begin();
             }

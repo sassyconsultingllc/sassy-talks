@@ -18,7 +18,7 @@
  *   HEAD   /share/<id>       → 200/404 existence only; never burns the blob.
  *                              The /v/ landing page uses it to say "expired"
  *                              before opening the app, without consuming a
- *                              one-time invite.
+ *                              burn-after-read invite.
  *   DELETE /share/<id>?room=<id> → revoke early (requires room capability)
  *
  * Auth model: CREATE and DELETE require a capability token for the room the
@@ -29,8 +29,12 @@
  * 128-bit id *is* the bearer capability — and the blob is useless without the
  * #fragment key anyway.
  *
- * Optional one-time semantics: POST /share?burn=1 deletes the blob on first
- * successful GET (a dead-drop). KV layout: share:<id> in the SHARES namespace.
+ * Optional burn-after-read: POST /share?burn=1 deletes the blob on the first
+ * successful GET. This is best effort, not a single-use guarantee: KV is
+ * eventually consistent, so GETs arriving at other edge locations within
+ * about a minute of the first can still be served. User-facing copy must not
+ * promise "one-time"; the #fragment key, not the burn, is what protects the
+ * invite. KV layout: share:<id> in the SHARES namespace.
  */
 
 import { verifyCapabilityToken, extractToken, isValidRoomId, secretsFor } from "./relay-auth.js";
@@ -106,9 +110,9 @@ async function readShare(env, id) {
   const { value, metadata } = await env.SHARES.getWithMetadata(shareKey(id), { type: "arrayBuffer" });
   if (!value) return json({ error: "Not found or expired" }, 404);
 
-  // One-time dead-drop: remove on first read. Best-effort — a racing double
-  // GET could both succeed before the delete lands, which is acceptable for an
-  // invite blob that's useless without the #fragment key anyway.
+  // Burn-after-read: remove on first read. Best effort (see header): near-
+  // simultaneous GETs from other locations can still succeed before the
+  // delete propagates. The blob is useless without the #fragment key.
   if (metadata && metadata.burn) {
     try { await env.SHARES.delete(shareKey(id)); } catch { /* ignore */ }
   }

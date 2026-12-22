@@ -31,6 +31,7 @@ import {
   signCapabilityTokenV2,
   verifyIssuanceProof,
   extractToken,
+  keyIdFor,
 } from "./relay-auth.js";
 
 // Token lifetime in seconds. Short enough to limit replay risk, long enough
@@ -55,7 +56,10 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === "OPTIONS") {
+    // Preflight. /presence and /share answer their own OPTIONS (they accept
+    // Authorization and DELETE), so only the remaining paths get this generic
+    // answer; handling it here first used to shadow those route handlers.
+    if (request.method === "OPTIONS" && !isSelfPreflightPath(path)) {
       return new Response(null, { headers: CORS_HEADERS });
     }
 
@@ -103,25 +107,10 @@ export default {
     const wellKnownResp = handleWellKnownRoute(request, env, url);
     if (wellKnownResp) return wellKnownResp;
 
-    // Health check — 503 when required bindings/secrets are missing so probes
-    // and operators see a misconfigure before clients hit opaque /auth or /ws failures.
+    // Health check. Public and unauthenticated, so it reports only a bare
+    // status; which setting is missing goes to the operator log instead.
     if (path === "/" || path === "/health") {
-      const missing = [];
-      if (!env.AUTH_SECRET) missing.push("AUTH_SECRET");
-      if (!env.SHARES) missing.push("SHARES");
-      if (!env.LICENSES) missing.push("LICENSES");
-      if (missing.length) {
-        return jsonResponse({
-          service: "sassytalk-relay",
-          status: "misconfigured",
-          missing,
-        }, 503);
-      }
-      return jsonResponse({
-        service: "sassytalk-relay",
-        status: "ok",
-        max_peers_per_room: 16,
-      });
+      return healthResponse(env);
     }
 
     // Issue an HMAC-signed token bound to (roomId, expiry). Client hits this
@@ -210,7 +199,8 @@ export default {
       // Prefer Authorization / Sec-WebSocket-Protocol (desktop); keep ?token= for
       // Android/iOS and older clients. extractToken owns the precedence.
       const token = extractToken(request, url);
-      const identity = await verifyCapabilityIdentity(token, roomId, secretsFor(env));
+      const secrets = secretsFor(env);
+      const identity = await verifyCapabilityIdentity(token, roomId, secrets);
       if (identity.error) {
         return new Response(identity.error, { status: 401 });
       }
@@ -235,12 +225,46 @@ export default {
         identity.peer || (isValidPeerId(claimedPeer) ? claimedPeer : ""),
       );
       headers.set("X-Sassy-Token-Version", String(identity.version));
+      // Token expiry and the id of the key that signed it, so the room can
+      // close the socket once the token is long expired or its key has left
+      // the active set (rotation). In-band "reauth" extends a live socket.
+      headers.set("X-Sassy-Token-Exp", String(identity.expSec));
+      headers.set("X-Sassy-Key-Id", await keyIdFor(secrets[identity.keyIndex]));
       return room.fetch(new Request(request, { headers }));
     }
 
     return new Response("Not found", { status: 404 });
   },
 };
+
+function isSelfPreflightPath(path) {
+  return path === "/presence" || path === "/share" || path.startsWith("/share/");
+}
+
+/**
+ * /health. The relay itself needs AUTH_SECRET and the PTT_RELAY Durable
+ * Object; without either, /ws cannot work, so the status is 503 "degraded".
+ * SHARES (presence, share links, proof nonces) missing is 200 "degraded":
+ * live audio still flows. LICENSES (D1) is optional and does not affect
+ * health. Names of missing settings are logged, never returned.
+ */
+export function healthResponse(env) {
+  const core = [];
+  const optional = [];
+  if (!env.AUTH_SECRET) core.push("AUTH_SECRET");
+  if (!env.PTT_RELAY) core.push("PTT_RELAY");
+  if (!env.SHARES) optional.push("SHARES");
+  if (core.length || optional.length) {
+    console.warn(`health: missing ${[...core, ...optional].join(", ")}`);
+    return jsonResponse({ service: "sassytalk-relay", status: "degraded" },
+      core.length ? 503 : 200);
+  }
+  return jsonResponse({
+    service: "sassytalk-relay",
+    status: "ok",
+    max_peers_per_room: 16,
+  });
+}
 
 function jsonResponse(body, status = 200, cors = true) {
   const headers = { "Content-Type": "application/json" };

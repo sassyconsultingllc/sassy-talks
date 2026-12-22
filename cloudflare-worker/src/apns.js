@@ -41,7 +41,7 @@ function useSandbox(env) {
   return s === "1" || s === "true" || s === "yes";
 }
 
-export async function sendApnsWakePush(env, token, roomId) {
+export async function sendApnsWakePush(env, token, roomId, opts = {}) {
   const missing = missingApnsSecrets(env);
   if (missing.length) {
     const reason = `APNs not configured: missing ${missing.join(", ")}`;
@@ -63,13 +63,25 @@ export async function sendApnsWakePush(env, token, roomId) {
   // Encoded so a malformed token cannot alter the request path.
   const url = `https://${host}/3/device/${encodeURIComponent(token)}`;
   const wakeTs = String(Date.now());
+  const emergency = opts.emergency === true;
+  // A background (content-available, priority 5) push is throttled or delayed
+  // at Apple's discretion. An emergency wake is a visible alert at priority
+  // 10 instead, with generic text: who and where stay in the sealed beacon.
   const payload = {
-    aps: { "content-available": 1 },
+    aps: emergency
+      ? {
+        "content-available": 1,
+        alert: { title: "Sassy-Talk emergency", body: "A teammate raised an emergency. Open to respond." },
+        sound: "default",
+        "interruption-level": "time-sensitive",
+      }
+      : { "content-available": 1 },
     kind: "wake",
     type: "wake",
     room: String(roomId),
     ts: wakeTs,
     sentAt: wakeTs,
+    ...(emergency ? { urgency: "emergency" } : {}),
   };
 
   let res;
@@ -79,8 +91,8 @@ export async function sendApnsWakePush(env, token, roomId) {
       headers: {
         authorization: `bearer ${jwt}`,
         "apns-topic": env.APNS_BUNDLE_ID.trim(),
-        "apns-push-type": "background",
-        "apns-priority": "5",
+        "apns-push-type": emergency ? "alert" : "background",
+        "apns-priority": emergency ? "10" : "5",
         "content-type": "application/json",
       },
       body: JSON.stringify(payload),
@@ -97,11 +109,12 @@ export async function sendApnsWakePush(env, token, roomId) {
     reason = body?.reason || "";
   } catch { /* non-JSON */ }
 
-  // 410 Gone / BadDeviceToken / Unregistered → drop the presence row
-  const stale = res.status === 410
-    || reason === "BadDeviceToken"
-    || reason === "Unregistered"
-    || reason === "DeviceTokenNotForTopic";
+  const stale = isApnsTokenDead(res.status, reason);
+  if (!stale && (reason === "BadDeviceToken" || reason === "DeviceTokenNotForTopic")) {
+    // Every token fails this way when APNS_BUNDLE_ID or APNS_USE_SANDBOX is
+    // wrong. Keep the registrations and make the misconfiguration loud.
+    console.error(`APNs rejected token with ${reason}: check APNS_BUNDLE_ID / APNS_USE_SANDBOX`);
+  }
   return {
     ok: false,
     status: res.status,
@@ -171,4 +184,14 @@ function b64urlBytes(bytes) {
 /** Test helper: which required env names are absent (never returns values). */
 export function apnsConfigGaps(env) {
   return missingApnsSecrets(env);
+}
+
+/**
+ * Only 410 / Unregistered means the device token is dead. BadDeviceToken and
+ * DeviceTokenNotForTopic are also what EVERY token returns when the bundle id
+ * or sandbox flag is misconfigured; dropping rows on them wiped every iOS
+ * wake registration on the first wake after a bad deploy.
+ */
+export function isApnsTokenDead(status, reason) {
+  return status === 410 || reason === "Unregistered";
 }

@@ -187,9 +187,12 @@ impl EmergencySignal {
             flags |= FLAG_HAS_NOTE;
         }
 
-        let sender = self.sender_id.as_bytes();
-        // sender_id length prefix is a u8; clamp defensively.
-        let sender_len = sender.len().min(u8::MAX as usize);
+        // sender_id length prefix is a u8; clamp on a UTF-8 char boundary so
+        // a long multi-byte name never yields bytes the receiver rejects as
+        // invalid UTF-8 (which would silently drop the beacon).
+        let sender_owned = truncate_utf8(&self.sender_id, u8::MAX as usize);
+        let sender = sender_owned.as_bytes();
+        let sender_len = sender.len();
 
         let mut p = Vec::with_capacity(3 + 8 + 1 + sender_len + 8 + 1 + 32);
         p.push(SIGNAL_VERSION);
@@ -288,8 +291,9 @@ impl EmergencyClear {
     }
 
     fn encode_payload(&self) -> Vec<u8> {
-        let sender = self.sender_id.as_bytes();
-        let sender_len = sender.len().min(u8::MAX as usize);
+        let sender_owned = truncate_utf8(&self.sender_id, u8::MAX as usize);
+        let sender = sender_owned.as_bytes();
+        let sender_len = sender.len();
         let mut p = Vec::with_capacity(1 + 8 + 1 + sender_len);
         p.push(CLEAR_VERSION);
         p.extend_from_slice(&self.timestamp_ms.to_le_bytes());
@@ -351,6 +355,12 @@ pub struct EmergencyState {
     /// `Some` while an emergency is active — holds the signal we keep
     /// re-broadcasting and the `now_ms` of the last beacon we emitted.
     active: Option<ActiveBeacon>,
+    /// Highest beacon stamp sent for the current incident. Receivers keep the
+    /// highest stamp they saw and refuse a stand-down older than it, so the
+    /// clear is stamped at least this high even if the clock stepped back
+    /// mid-SOS. Beacons themselves keep the live clock, so a clock that was
+    /// fast and then corrected is accepted again at once.
+    max_stamp_sent_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +376,7 @@ impl EmergencyState {
             sender_id: sender_id.into(),
             interval_ms: DEFAULT_BEACON_INTERVAL_MS,
             active: None,
+            max_stamp_sent_ms: 0,
         }
     }
 
@@ -376,6 +387,7 @@ impl EmergencyState {
             sender_id: sender_id.into(),
             interval_ms: interval_ms.max(1),
             active: None,
+            max_stamp_sent_ms: 0,
         }
     }
 
@@ -409,6 +421,7 @@ impl EmergencyState {
     ) -> Vec<u8> {
         let signal = EmergencySignal::new(self.sender_id.clone(), kind, now_ms, coord, note);
         let frame = signal.encode();
+        self.max_stamp_sent_ms = self.max_stamp_sent_ms.max(now_ms);
         self.active = Some(ActiveBeacon {
             signal,
             last_beacon_ms: now_ms,
@@ -435,6 +448,24 @@ impl EmergencyState {
         }
         active.last_beacon_ms = now_ms;
         active.signal.timestamp_ms = now_ms;
+        self.max_stamp_sent_ms = self.max_stamp_sent_ms.max(now_ms);
+        Some(active.signal.encode())
+    }
+
+    /// Re-target the controller at a new display name, keeping the current
+    /// incident's stamp high-water mark (re-activation mid-incident).
+    pub fn rename(&mut self, sender_id: impl Into<String>) {
+        self.sender_id = sender_id.into();
+    }
+
+    /// Drop the coordinate and note from the active beacon and return the
+    /// re-encoded frame. Used when a beacon can no longer be sealed (session
+    /// key gone mid-emergency): the distress call keeps going out, but never
+    /// with a location or free text in the clear. `None` when inactive.
+    pub fn redact_private(&mut self) -> Option<Vec<u8>> {
+        let active = self.active.as_mut()?;
+        active.signal.coord = None;
+        active.signal.note = None;
         Some(active.signal.encode())
     }
 
@@ -443,7 +474,9 @@ impl EmergencyState {
     /// active.
     pub fn clear(&mut self, now_ms: u64) -> Option<Vec<u8>> {
         if self.active.take().is_some() {
-            Some(EmergencyClear::new(self.sender_id.clone(), now_ms).encode())
+            let stamp = now_ms.max(self.max_stamp_sent_ms);
+            self.max_stamp_sent_ms = 0;
+            Some(EmergencyClear::new(self.sender_id.clone(), stamp).encode())
         } else {
             None
         }
@@ -821,6 +854,38 @@ mod tests {
     }
 
     #[test]
+    fn redact_private_strips_coord_and_note() {
+        let mut st = EmergencyState::new("alice");
+        st.activate_with(
+            EmergencyKind::Sos,
+            1_000,
+            Some(FixedCoord::from_degrees(43.3, -89.7)),
+            Some("leg injury".into()),
+        );
+        let frame = st.redact_private().expect("active");
+        let tlv = protocol::parse_tlv(&frame).unwrap();
+        let back = EmergencySignal::decode(tlv.payload).unwrap();
+        assert!(back.coord.is_none());
+        assert!(back.note.is_none());
+        // Later re-broadcasts stay redacted.
+        let again = st.tick(1_000 + DEFAULT_BEACON_INTERVAL_MS).unwrap();
+        let back = EmergencySignal::decode(protocol::parse_tlv(&again).unwrap().payload).unwrap();
+        assert!(back.coord.is_none() && back.note.is_none());
+        assert!(EmergencyState::new("x").redact_private().is_none());
+    }
+
+    #[test]
+    fn long_multibyte_sender_is_truncated_on_char_boundary() {
+        let name: String = std::iter::repeat('\u{00e9}').take(200).collect(); // 400 bytes
+        let sig = EmergencySignal::new(name, EmergencyKind::Sos, 1, None, None);
+        let frame = sig.encode();
+        let back = EmergencySignal::decode(protocol::parse_tlv(&frame).unwrap().payload)
+            .expect("receiver must accept a truncated multi-byte sender");
+        assert!(back.sender_id.len() <= 255);
+        assert!(back.sender_id.chars().all(|c| c == '\u{00e9}'));
+    }
+
+    #[test]
     fn note_is_truncated_to_max_len() {
         let long = "x".repeat(MAX_NOTE_LEN + 50);
         let sig = EmergencySignal::new("a", EmergencyKind::Sos, 1, None, Some(long));
@@ -976,5 +1041,46 @@ mod tests {
         // Re-arm and it works again.
         d.set_armed(true);
         assert_eq!(d.update(0, false, 89.0), ManDownPhase::Settling);
+    }
+
+    #[test]
+    fn clock_stepped_back_mid_sos_still_clears() {
+        let mut st = EmergencyState::new("a");
+        st.activate(1_000_000);
+        let _ = st.tick(1_010_000);
+        // Clock corrected 10 minutes backwards, then I'M OK.
+        let frame = st.clear(1_010_000 - 600_000).unwrap();
+        let tlv = protocol::parse_tlv(&frame).unwrap();
+        let clear = EmergencyClear::decode(tlv.payload).unwrap();
+        assert!(clear.timestamp_ms >= 1_010_000);
+    }
+
+    #[test]
+    fn fast_clock_corrected_mid_sos_beacons_follow_the_live_clock() {
+        let mut st = EmergencyState::new("a");
+        let fast = 1_000_000 + 2 * 3_600_000;
+        st.activate(fast);
+        let frame = st.tick(1_000_000).or_else(|| st.tick(1_006_000)).unwrap();
+        let tlv = protocol::parse_tlv(&frame).unwrap();
+        let sig = EmergencySignal::decode(tlv.payload).unwrap();
+        assert_eq!(sig.timestamp_ms, 1_006_000);
+        // ...but the clear is still not older than anything sent.
+        let clear = st.clear(1_007_000).unwrap();
+        let tlv = protocol::parse_tlv(&clear).unwrap();
+        assert_eq!(
+            EmergencyClear::decode(tlv.payload).unwrap().timestamp_ms,
+            fast
+        );
+    }
+
+    #[test]
+    fn re_activation_mid_incident_keeps_the_clear_high_enough() {
+        let mut st = EmergencyState::new("a");
+        st.activate(2_000_000);
+        st.rename("b");
+        st.activate(1_000_000); // clock stepped back, user pressed SOS again
+        let clear = st.clear(1_000_500).unwrap();
+        let tlv = protocol::parse_tlv(&clear).unwrap();
+        assert!(EmergencyClear::decode(tlv.payload).unwrap().timestamp_ms >= 2_000_000);
     }
 }

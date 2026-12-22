@@ -55,18 +55,20 @@ pub struct CryptoEngine {
     // Key rotation timestamp
     key_created_at: Option<std::time::Instant>,
 
-    // Per-engine nonce state: a random 32-bit prefix fixed at construction plus
-    // a monotonic 64-bit counter. Interior-mutable so `next_nonce` works through
+    // Per-engine nonce state: a random 64-bit prefix fixed at construction plus
+    // a monotonic 32-bit counter (same layout as sassytalkie-core). A 32-bit
+    // prefix hit the birthday bound after ~65k engines under one PSK, with
+    // every engine's counter starting at 0 — a real (key, nonce) reuse risk. Interior-mutable so `next_nonce` works through
     // the shared `&CryptoEngine` held in the transport's RwLock without a write
     // lock. Each engine instance picks an independent prefix, so two engines
     // sharing a pairwise key (the two ends of a peer link) never collide.
-    nonce_prefix: [u8; 4],
+    nonce_prefix: [u8; 8],
     nonce_counter: AtomicU64,
 }
 
 impl CryptoEngine {
     pub fn new() -> Self {
-        let mut nonce_prefix = [0u8; 4];
+        let mut nonce_prefix = [0u8; 8];
         OsRng.fill_bytes(&mut nonce_prefix);
         Self {
             secret_key: None,
@@ -106,6 +108,10 @@ impl CryptoEngine {
 
         let peer_public = PublicKey::from(*peer_public);
         let shared_secret = secret.diffie_hellman(&peer_public);
+        // Low-order peer key => all-zero, attacker-known shared secret.
+        if !shared_secret.was_contributory() {
+            return Err(CryptoError::KeyDerivationFailed);
+        }
 
         // Derive symmetric key using HKDF-like derivation
         let key_bytes = self.derive_key(shared_secret.as_bytes());
@@ -138,6 +144,10 @@ impl CryptoEngine {
             .ok_or(CryptoError::KeyDerivationFailed)?;
         let peer_public = PublicKey::from(*peer_public);
         let shared_secret = secret.diffie_hellman(&peer_public);
+        // Low-order peer key => all-zero, attacker-known shared secret.
+        if !shared_secret.was_contributory() {
+            return Err(CryptoError::KeyDerivationFailed);
+        }
         let key_bytes = self.derive_key(shared_secret.as_bytes());
         let mut engine = CryptoEngine::new();
         engine.set_key(&key_bytes)?;
@@ -218,22 +228,23 @@ impl CryptoEngine {
             .map_err(|_| CryptoError::DecryptionFailed)
     }
 
-    /// Next unique nonce for THIS engine: 32-bit random prefix || 64-bit BE
+    /// Next unique nonce for THIS engine: 64-bit random prefix || 32-bit BE
     /// counter. Use this for every production encrypt — it guarantees a unique
-    /// (key, nonce) pair for the engine's lifetime. Returns Err when the counter
-    /// would overflow (2^64 frames ≈ never, but fail closed rather than wrap and
-    /// reuse a nonce). Takes &self via an atomic so it works through the shared
-    /// engine handle in the transport's RwLock.
+    /// (key, nonce) pair for the engine's lifetime. Returns Err once 2^32
+    /// frames have been sealed (about 2.7 years of 20 ms audio) instead of
+    /// wrapping and reusing a nonce. The nonce travels with each frame, so
+    /// receivers need no change. Takes &self via an atomic so it works through
+    /// the shared engine handle in the transport's RwLock.
     pub fn next_nonce(&self) -> Result<[u8; 12], CryptoError> {
         let ctr = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
-        if ctr == u64::MAX {
+        if ctr > u32::MAX as u64 {
             // Counter exhausted — refuse to encrypt rather than wrap to 0 and
             // reuse a nonce under the same key.
             return Err(CryptoError::EncryptionFailed);
         }
         let mut nonce = [0u8; 12];
-        nonce[..4].copy_from_slice(&self.nonce_prefix);
-        nonce[4..].copy_from_slice(&ctr.to_be_bytes());
+        nonce[..8].copy_from_slice(&self.nonce_prefix);
+        nonce[8..].copy_from_slice(&(ctr as u32).to_be_bytes());
         Ok(nonce)
     }
 

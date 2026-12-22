@@ -339,7 +339,10 @@ class AutoConnectManager private constructor(private val context: Context) {
     private suspend fun autoConnectLocked(walkieService: WalkieService?): Boolean {
         walkieServiceRef = walkieService
         val generation = connectGeneration
-        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayUseRadio(context)) {
+        // Re-applied on every connect so a trial spent, a purchase or a lapse
+        // during a long-lived process takes effect at the next channel.
+        com.sassyconsulting.sassytalkie.license.TrialGate.applyVoiceLock(context)
+        if (!com.sassyconsulting.sassytalkie.license.TrialGate.mayConnect(context)) {
             Log.i(TAG, "autoConnect: not entitled — refusing to start transports")
             _state.value = ConnectState.FAILED
             _statusText.value = "Locked — unlock to connect"

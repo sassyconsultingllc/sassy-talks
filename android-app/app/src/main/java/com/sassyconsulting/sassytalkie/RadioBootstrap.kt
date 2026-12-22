@@ -49,6 +49,9 @@ object RadioBootstrap {
             if (!started || !SassyTalkNative.isInitialized()) {
                 started = startOnce(app)
             }
+            if (started) {
+                com.sassyconsulting.sassytalkie.license.TrialGate.applyVoiceLock(app)
+            }
             State(
                 nativeReady = started && SassyTalkNative.isInitialized(),
                 sessionActive = started && !SassyTalkNative.getSessionId().isNullOrBlank(),

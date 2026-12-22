@@ -164,6 +164,8 @@ pub struct AppStatus {
     pub channel_busy: bool,
     /// Why our last transmission ended on its own (preempted / time limit).
     pub tx_notice: Option<String>,
+    /// Teammates currently in SOS / man-down, until their raiser clears it.
+    pub peer_emergencies: Vec<sassytalkie_core::peer_emergency::PeerEmergency>,
 }
 
 /// Get application status
@@ -185,6 +187,12 @@ pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus, St
         is_receiving,
         channel_busy,
         tx_notice,
+        peer_emergencies: crate::transport::control_plane::peer_emergencies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active()
+            .cloned()
+            .collect(),
     })
 }
 
@@ -340,8 +348,13 @@ pub async fn set_encryption_enabled(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
+    // Encryption is not optional: audio never leaves the device unsealed.
+    // The command stays registered so older frontends get a clear error.
+    if !enabled {
+        return Err("Encryption cannot be turned off".to_string());
+    }
     let mut config = state.get_transport_config().await;
-    config.encryption_enabled = enabled;
+    config.encryption_enabled = true;
     state.set_transport_config(config).await;
     Ok(())
 }
@@ -404,7 +417,6 @@ pub async fn wipe_session(state: State<'_, Arc<AppState>>) -> Result<(), String>
 pub async fn get_cellular_status(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     Ok(state.cellular_status().await.unwrap_or_default())
 }
-
 
 /// Recent-sessions (cohort) history as a JSON array. Holds no key material —
 /// it's a display list of past sessions (group name, host, last joined).

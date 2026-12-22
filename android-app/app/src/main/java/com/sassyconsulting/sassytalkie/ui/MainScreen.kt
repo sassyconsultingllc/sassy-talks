@@ -39,6 +39,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.sassyconsulting.sassytalkie.RelayConnectionState
 import com.sassyconsulting.sassytalkie.SassyTalkNative
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import com.sassyconsulting.sassytalkie.SessionShareLink
 import com.sassyconsulting.sassytalkie.TranscriptionBridge
 import com.sassyconsulting.sassytalkie.WalkieService
@@ -196,6 +199,7 @@ fun MainScreen(
     // moment the count can change — see TrialGate.noteQualifyingSession above.
     var trialWarn by remember { mutableStateOf(false) }
     var trialLeft by remember { mutableIntStateOf(0) }
+    val voiceLocked by SassyTalkNative.voiceLockedFlow.collectAsState()
     LaunchedEffect(trialPeerIds.isNotEmpty()) {
         withContext(Dispatchers.IO) {
             val warn = com.sassyconsulting.sassytalkie.license.TrialGate.shouldWarn(context)
@@ -432,7 +436,10 @@ fun MainScreen(
         // Trial countdown. Shown only for the last two free sessions: the
         // paywall used to arrive with no warning at all, and a countdown from
         // five would nag someone who has barely started.
-        if (trialWarn) {
+        if (voiceLocked) {
+            VoiceLockedBanner(onUnlock = onShowUpgrade)
+            Spacer(modifier = Modifier.height(6.dp))
+        } else if (trialWarn) {
             TrialCountdownBanner(sessionsLeft = trialLeft, onUpgrade = onShowUpgrade)
             Spacer(modifier = Modifier.height(6.dp))
         }
@@ -755,6 +762,7 @@ fun MainScreen(
             val ptt = walkieService?.pttCoordinator
             val started = when {
                 ptt != null -> ptt.onPttPressed()
+                SassyTalkNative.voiceLocked -> false
                 SassyTalkNative.isConnected() -> {
                     SassyTalkNative.pttStart()
                     true
@@ -765,8 +773,12 @@ fun MainScreen(
                 isTransmitting = true
                 walkieService?.updateNotification("Transmitting on CH $currentChannel")
             } else {
-                pressRejectedMsg = walkieService?.pttCoordinator?.pttRejectReason?.value
-                    ?: "No route to peers \u2014 check connection"
+                pressRejectedMsg = if (SassyTalkNative.voiceLocked) {
+                    "Unlock to talk. SOS still works."
+                } else {
+                    walkieService?.pttCoordinator?.pttRejectReason?.value
+                        ?: "No route to peers \u2014 check connection"
+                }
             }
         }
         val stopTx = {
@@ -1065,10 +1077,20 @@ fun MainScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showSosConfirm = false
-                    val ok = walkieService?.pttCoordinator?.raiseEmergency() ?: false
-                    if (!ok) {
+                    val coordinator = walkieService?.pttCoordinator
+                    if (coordinator == null) {
+                        // Nothing was armed: say so plainly instead of
+                        // claiming a retry loop that does not exist.
                         scope.launch {
-                            snackbarHost.showSnackbar("SOS not sent yet — no connection. Retrying every second.")
+                            snackbarHost.showSnackbar(
+                                message = "SOS NOT SENT — the radio service is not running. Reopen SassyTalk and press SOS again.",
+                                withDismissAction = true,
+                                duration = SnackbarDuration.Indefinite,
+                            )
+                        }
+                    } else if (!coordinator.raiseEmergency()) {
+                        scope.launch {
+                            snackbarHost.showSnackbar("SOS armed but not delivered yet — no connection. Retrying every second.")
                         }
                     }
                 }) {
@@ -1083,7 +1105,7 @@ fun MainScreen(
             title = { Text("Broadcast emergency?", color = EmergencyRed) },
             text = {
                 Text(
-                    "Every device on this channel will show a full-screen alert with your " +
+                    "Every device on this channel gets an emergency alert with your " +
                         "name until you stand down. Use \"I'M OK\" on the banner to clear it.",
                     color = TextGray,
                     fontSize = 14.sp,
@@ -1628,6 +1650,42 @@ private fun PTTButton(
  * remember it later, but ignoring it costs them nothing until the count runs
  * out.
  */
+/** Safety mode: no license or trial. Voice is locked; SOS sends and alerts. */
+@Composable
+private fun VoiceLockedBanner(onUnlock: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+        colors = CardDefaults.cardColors(containerColor = SurfaceBg),
+        shape = RoundedCornerShape(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Default.Info,
+                contentDescription = null,
+                tint = Orange,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Voice is locked. SOS still sends and alerts.",
+                color = TextGray,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = onUnlock,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            ) {
+                Text("Unlock", color = Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
 @Composable
 private fun TrialCountdownBanner(sessionsLeft: Int, onUpgrade: () -> Unit) {
     Card(
